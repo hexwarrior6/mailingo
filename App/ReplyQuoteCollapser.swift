@@ -1,4 +1,5 @@
 import Foundation
+import EmailCore
 
 /// Trusted rendering code, evaluated by the app while email-authored scripts remain disabled.
 /// Uses native <details>: mouse and keyboard toggling require no email JavaScript.
@@ -7,16 +8,17 @@ enum ReplyQuoteCollapser {
 
     static func script(expandedIDs: [String] = []) -> String {
         let json = String(data: try! JSONSerialization.data(withJSONObject: expandedIDs), encoding: .utf8)!
-        return "(" + implementation + ")(" + json + ")"
+        return "(" + implementation + ")(" + json + ", '\(ReplyQuotePolicy.outlookHistoryAttribute)')"
     }
 
     private static let implementation = #"""
-    (expandedIDs) => {
+    (expandedIDs, outlookHistoryAttribute) => {
         const body = document.body;
         if (!body) return 0;
         if (body.querySelector('details[data-mailingo-quote]')) return body.querySelectorAll('details[data-mailingo-quote]').length;
         const quoteSelector = 'blockquote[type="cite" i], .gmail_quote, .gmail_quote_container, .yahoo_quoted, .protonmail_quote, .moz-cite-prefix';
         const tailSelector = '[id="divRplyFwdMsg" i], [id="appendonsend" i]';
+        const outlookDivider = body.querySelector('[' + outlookHistoryAttribute + ']');
         const attribution = text => /^On\s+.+(?:wrote|sent):\s*$/i.test(text.trim()) || /^-{2,}\s*(?:Original Message|原始邮件|原始郵件)\s*-{2,}$/i.test(text.trim());
         const opened = new Set(expandedIDs);
         let nextID = 0;
@@ -60,6 +62,7 @@ enum ReplyQuoteCollapser {
         const containers = Array.from(body.querySelectorAll(quoteSelector)).filter(node => !node.parentElement?.closest(quoteSelector));
         for (const node of containers) {
             if (!node.isConnected || node.closest('details[data-mailingo-quote]')) continue;
+            if (outlookDivider && (outlookDivider.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
             let start = node;
             let end = node;
             // Plain fallback marks quote lines with spans separated by <br>.
@@ -83,11 +86,16 @@ enum ReplyQuoteCollapser {
             fold(range);
         }
         // Outlook's history extends beyond the header container across siblings.
-        const tail = Array.from(body.querySelectorAll(tailSelector)).find(node => !node.closest('details[data-mailingo-quote]'));
+        const tail = outlookDivider || Array.from(body.querySelectorAll(tailSelector)).find(node => !node.closest('details[data-mailingo-quote]'));
         if (tail) {
             const range = document.createRange();
             range.setStartBefore(tail);
-            range.setEnd(body, body.childNodes.length);
+            const attachments = body.querySelector(':scope > .mailingo-attachments');
+            if (outlookDivider && attachments && (tail.compareDocumentPosition(attachments) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                range.setEndBefore(attachments);
+            } else {
+                range.setEnd(body, body.childNodes.length);
+            }
             fold(range);
         } else if (!containers.length) {
             // Unstructured HTML / <pre> reply separators: match whole lines only.

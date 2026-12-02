@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Recognize quoted history in Outlook replies that use a divider and embedded message headers, excluding it from translation and collapsing it by default.
+
 ## [0.1.4] - 2026-11-14
 
 ### Fixed

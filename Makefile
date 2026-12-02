@@ -79,11 +79,18 @@ dmg: build
 # 渲染是唯一**没法用单元测试覆盖**的一环：它要跑真的 WKWebView、
 # 真的走一遍 WKURLSchemeHandler。没有这个目标时，改了渲染代码只能靠人眼看。
 check-reply-quotes:
-	@mkdir -p "$(CURDIR)/.build/swiftcache"
+	@mkdir -p "$(CURDIR)/.build/swiftcache" "$(CURDIR)/.build/reply-quote-check"
 	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
+	  -emit-library -emit-module -module-name EmailCore \
+	  $$(find Packages/MailingoKit/Sources/EmailCore -name '*.swift') \
+	  -o "$(CURDIR)/.build/reply-quote-check/libEmailCore.dylib"
+	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
+	  -I "$(CURDIR)/.build/reply-quote-check" -L "$(CURDIR)/.build/reply-quote-check" -lEmailCore \
+	  -Xlinker -rpath -Xlinker "$(CURDIR)/.build/reply-quote-check" \
 	  App/ReplyQuoteCollapser.swift Scripts/check-reply-quotes.swift \
 	  -o "$(CURDIR)/.build/check-reply-quotes"
-	"$(CURDIR)/.build/check-reply-quotes" "$(CURDIR)/.build/reply-quotes-preview.png"
+	"$(CURDIR)/.build/check-reply-quotes" "$(CURDIR)/.build/reply-quotes-preview.png" \
+	  Packages/MailingoKit/Tests/EmailCoreTests/Fixtures/outlook-word-reply.html
 
 check-render:
 	@mkdir -p "$(SPMDIR)/tmp" "$(CURDIR)/.build/swiftcache"

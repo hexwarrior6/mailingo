@@ -4,6 +4,7 @@
 import AppKit
 import WebKit
 import Foundation
+import EmailCore
 
 @MainActor
 final class FoldCheck: NSObject, WKNavigationDelegate {
@@ -11,16 +12,29 @@ final class FoldCheck: NSObject, WKNavigationDelegate {
     let window: NSWindow
     var index = 0
     var restoring = false
-    let cases: [(String, String, Int)] = [
-        ("Outlook", "<div><p id='current'>Current reply</p><div id='divRplyFwdMsg'><b>From:</b> Alex</div><p id='old'>Old reply</p></div>", 1),
-        ("Apple inline", "<p id='current'>First reply</p><div>On Monday, Alex wrote:</div><blockquote type='cite'><p id='old'>Old reply</p><blockquote type='cite'>Older reply</blockquote></blockquote><p id='inline'>Another current reply</p>", 1),
-        ("Gmail", "<p id='current'>Current reply</p><div class='gmail_quote'><p id='old'>Old reply</p></div>", 1),
-        ("Plain inline", "<p id='current'>Current reply<br><span class='gmail_quote' id='old'>&gt; Old reply</span><br><span class='gmail_quote'>&gt; Older reply</span><br><span id='inline'>Another current reply</span></p>", 1),
-        ("Plain separator", "<p id='current'>Current reply<br>On Monday, Alex wrote:<br><span id='old'>Old reply</span></p>", 1),
-        ("Ordinary quote", "<p id='current'>Review this quote</p><blockquote id='old'>Literary quote</blockquote>", 0),
-        ("Table tail", "<table><tbody><tr><td><p id='current'>Current reply</p><div id='divRplyFwdMsg'>From: Alex</div><p id='old'>Old reply</p></td></tr></tbody></table>", 1)
-    ]
-    override init() {
+    let previewURL: URL
+    let cases: [(String, String, Int)]
+    init(previewURL: URL, fixtureURL: URL) throws {
+        self.previewURL = previewURL
+        let wordReply = try String(contentsOf: fixtureURL, encoding: .utf8)
+        let raw = Data("Content-Type: text/html; charset=utf-8\r\n\r\n\(wordReply)".utf8)
+        let analysis = try EmailInspector.analyze(rawMessage: raw)
+        let translated = try EmailInspector.apply(
+            translations: [0: "维护将于明天上午 10 点开始。", 1: "运维团队"],
+            to: analysis
+        ).splicedHTML
+        cases = [
+            ("Outlook", "<div><p id='current'>Current reply</p><div id='divRplyFwdMsg'><b>From:</b> Alex</div><p id='old'>Old reply</p></div>", 1),
+            ("Apple inline", "<p id='current'>First reply</p><div>On Monday, Alex wrote:</div><blockquote type='cite'><p id='old'>Old reply</p><blockquote type='cite'>Older reply</blockquote></blockquote><p id='inline'>Another current reply</p>", 1),
+            ("Gmail", "<p id='current'>Current reply</p><div class='gmail_quote'><p id='old'>Old reply</p></div>", 1),
+            ("Plain inline", "<p id='current'>Current reply<br><span class='gmail_quote' id='old'>&gt; Old reply</span><br><span class='gmail_quote'>&gt; Older reply</span><br><span id='inline'>Another current reply</span></p>", 1),
+            ("Plain separator", "<p id='current'>Current reply<br>On Monday, Alex wrote:<br><span id='old'>Old reply</span></p>", 1),
+            ("Ordinary quote", "<p id='current'>Review this quote</p><blockquote id='old'>Literary quote</blockquote>", 0),
+            ("Table tail", "<table><tbody><tr><td><p id='current'>Current reply</p><div id='divRplyFwdMsg'>From: Alex</div><p id='old'>Old reply</p></td></tr></tbody></table>", 1),
+            ("Word Outlook original", wordReply + "<div class='mailingo-attachments' id='inline'>Current attachment</div>", 1),
+            ("Signature divider", "<p id='current'>Current reply</p><hr><p>From: Our team<br>Contact us for details.</p><p id='inline'>Current follow-up</p>", 0),
+            ("Word Outlook translated", translated, 1)
+        ]
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 620, height: 300), configuration: config)
@@ -35,7 +49,8 @@ final class FoldCheck: NSObject, WKNavigationDelegate {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
         controller.addUserScript(WKUserScript(source: ReplyQuoteCollapser.script(expandedIDs: restoring ? ["0"] : []), injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
-        webView.loadHTMLString("<html><body style='font:15px -apple-system; padding:18px'><h3>\(fixture.0)</h3>\(fixture.1)<script>document.body.dataset.untrusted = 'ran'</script></body></html>", baseURL: nil)
+        let html = "<html><body style='font:15px -apple-system; padding:18px'><h3>\(fixture.0)</h3>\(fixture.1)<script>document.body.dataset.untrusted = 'ran'</script></body></html>"
+        webView.loadHTMLString(ReplyQuotePolicy.markOutlookHistoryForRendering(in: html), baseURL: nil)
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.evaluateJavaScript("document.querySelectorAll('details[data-mailingo-quote]').length") { result, error in
@@ -47,7 +62,7 @@ final class FoldCheck: NSObject, WKNavigationDelegate {
                 webView.evaluateJavaScript(ReplyQuoteCollapser.expandedStateScript) { result, error in
                     guard error == nil, (result as? [String]) == ["0"] else { print("FAIL restored disclosure"); exit(1) }
                     print("PASS restored expanded state: \(self.cases[self.index].0)")
-                    self.advance()
+                self.snapshotIfNeeded()
                 }
                 return
             }
@@ -70,13 +85,24 @@ final class FoldCheck: NSObject, WKNavigationDelegate {
             """) { result, error in
                 guard error == nil, (result as? Bool) == true else { print("FAIL behavior \(self.cases[self.index].0): \(String(describing: result)) \(String(describing: error))"); exit(1) }
                 print("PASS \(self.cases[self.index].0): default closed, toggle works, current reply visible, email scripts disabled")
-                if self.index == 0 {
-                    webView.takeSnapshot(with: nil) { image, _ in
-                        if let image, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) { try? png.write(to: URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "/tmp/mailingo-fold-preview.png")) }
-                        self.advance()
-                    }
-                } else { self.advance() }
+                self.snapshotIfNeeded()
             }
+        }
+    }
+    func snapshotIfNeeded() {
+        guard index == cases.count - 1 else { advance(); return }
+        let output = restoring
+            ? previewURL.deletingPathExtension().appendingPathExtension("expanded.png")
+            : previewURL
+        webView.takeSnapshot(with: nil) { image, error in
+            guard error == nil, let tiff = image?.tiffRepresentation,
+                  let bitmap = NSBitmapImageRep(data: tiff),
+                  let png = bitmap.representation(using: .png, properties: [:]) else {
+                print("FAIL Outlook snapshot: \(String(describing: error))")
+                exit(1)
+            }
+            do { try png.write(to: output) } catch { print("FAIL writing snapshot: \(error)"); exit(1) }
+            self.advance()
         }
     }
     func advance() {
@@ -87,15 +113,22 @@ final class FoldCheck: NSObject, WKNavigationDelegate {
         }
         restoring = false
         index += 1
-        if index == cases.count { print("PASS all 7 WebKit fixtures"); exit(0) }
+        if index == cases.count { print("PASS all \(cases.count) WebKit fixtures"); exit(0) }
         load()
     }
 }
 @main struct Main {
-    @MainActor static func main() {
+    @MainActor static func main() throws {
+        guard CommandLine.arguments.count == 3 else {
+            print("Usage: check-reply-quotes <preview.png> <outlook-word-reply.html>")
+            exit(1)
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let check = FoldCheck()
+        let check = try FoldCheck(
+            previewURL: URL(fileURLWithPath: CommandLine.arguments[1]),
+            fixtureURL: URL(fileURLWithPath: CommandLine.arguments[2])
+        )
         check.load()
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { print("FAIL timed out"); exit(1) }
         app.run()

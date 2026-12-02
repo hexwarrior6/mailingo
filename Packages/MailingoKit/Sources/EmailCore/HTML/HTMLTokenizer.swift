@@ -79,10 +79,17 @@ struct HTMLTokenizer {
     /// 调用方（App 在快速切邮件时）会在结果不再需要时取消它，
     /// 所以这里每隔一段就查一次，让旧的活能提前停。
     static func textRuns(in html: String) throws -> [TextRun] {
+        try scan(in: html, detectOutlookHistory: false).runs
+    }
+
+    static func scan(in html: String, detectOutlookHistory: Bool) throws -> (
+        runs: [TextRun], outlookHistoryMarker: String.Index?
+    ) {
         var runs: [TextRun] = []
         var stack: [OpenElement] = []
         var i = html.startIndex
         var quotedTail = false
+        var outlookHistoryMarker: String.Index?
         var nextElementID = 0
 
         while i < html.endIndex {
@@ -162,10 +169,21 @@ struct HTMLTokenizer {
             } else {
                 let isSelfClosing = inner.hasSuffix("/")
                 let name = tagName(from: isSelfClosing ? inner.dropLast() : inner)
+                let opensContainer = !isSelfClosing && !voidElements.contains(name) && !name.isEmpty
+                let attributes = opensContainer ? ReplyQuotePolicy.attributes(in: String(inner)) : [:]
 
-                if !isSelfClosing, !voidElements.contains(name), !name.isEmpty {
+                if detectOutlookHistory, !quotedTail,
+                   opensContainer || name == "hr",
+                   ReplyQuotePolicy.isOutlookDivider(name: name, attributes: attributes),
+                   !stack.contains(where: { $0.isReplyQuote || $0.name == "blockquote" || $0.name == "head" }),
+                   ReplyQuotePolicy.hasOutlookHeader(in: html[html.index(after: gt)...]) {
+                    // Insert the display marker immediately after the tag name, including for <hr/>.
+                    outlookHistoryMarker = html.index(inner.startIndex, offsetBy: name.count)
+                    quotedTail = true
+                }
+
+                if opensContainer {
                     // 用 '<' 的偏移作为这个元素的唯一身份
-                    let attributes = ReplyQuotePolicy.attributes(in: String(inner))
                     if ReplyQuotePolicy.startsQuotedTail(attributes) { quotedTail = true }
                     nextElementID += 1
                     stack.append(OpenElement(
@@ -193,7 +211,7 @@ struct HTMLTokenizer {
             i = html.index(after: gt)
         }
 
-        return runs
+        return (runs, outlookHistoryMarker)
     }
 
     /// 骨架：把所有文本节点替换成同一个占位符，其余字节原样保留。

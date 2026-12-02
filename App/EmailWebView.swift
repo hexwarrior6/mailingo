@@ -207,7 +207,7 @@ struct EmailWebView: NSViewRepresentable {
                 return cached
             }
             let base = CIDReferenceRewriter.rewrite(
-                EmailAutolink.linkify(sourceHTML)
+                EmailAutolink.linkify(ReplyQuotePolicy.markOutlookHistoryForRendering(in: sourceHTML))
             )
             cachedBaseSourceHTML = sourceHTML
             cachedBaseHTML = base

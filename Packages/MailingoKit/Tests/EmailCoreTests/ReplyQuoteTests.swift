@@ -18,6 +18,45 @@ final class ReplyQuoteTests: XCTestCase {
         XCTAssertEqual(try texts("<p>Current reply</p><div id=divRplyFwdMsg><b>From:</b> Alex</div><p>Old reply</p>"), ["Current reply"])
     }
 
+    func testWordOutlookHistoryIsSkippedAndOnlyRenderingCopyIsMarked() throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "outlook-word-reply", withExtension: "html", subdirectory: "Fixtures"))
+        let html = try String(contentsOf: fixture, encoding: .utf8)
+        let raw = Data("Content-Type: text/html; charset=utf-8\r\n\r\n\(html)".utf8)
+        let analysis = try EmailInspector.analyze(rawMessage: raw)
+        XCTAssertEqual(analysis.segments.map(\.sourceText), ["The maintenance starts tomorrow at 10 AM.", "Operations team"])
+        let inspection = try EmailInspector.apply(translations: [0: "维护将于明天上午 10 点开始。"], to: analysis)
+        XCTAssertTrue(inspection.fidelity.nonTextBytesIdentical)
+        XCTAssertTrue(inspection.splicedHTML.contains("The original notice lists the systems affected by maintenance."))
+        for source in [analysis.originalHTML, inspection.splicedHTML] {
+            let marker = ReplyQuotePolicy.outlookHistoryAttribute
+            XCTAssertFalse(source.contains(marker))
+            let rendered = ReplyQuotePolicy.markOutlookHistoryForRendering(in: source)
+            XCTAssertTrue(rendered.contains("<div \(marker) style=\"border:none;border-top:solid"))
+            XCTAssertEqual(rendered.replacingOccurrences(of: " \(marker)", with: ""), source)
+        }
+    }
+
+    func testOutlookHorizontalRuleAndRecipientFields() throws {
+        let html = "<p>Current reply</p><hr/><p><b>FROM:</b> Alex<br>Sent: Monday<br>To: Casey<br>Cc: Taylor<br>Subject: Previous message</p><p>History</p>"
+        XCTAssertEqual(try texts(html), ["Current reply"])
+        XCTAssertTrue(ReplyQuotePolicy.markOutlookHistoryForRendering(in: html)
+            .contains("<hr \(ReplyQuotePolicy.outlookHistoryAttribute)/>"))
+    }
+
+    func testOutlookDividerRequiresAnOrderedAndCompleteHeader() throws {
+        for html in [
+            "<hr><p>From: The support team</p><p>Current reply</p>",
+            "<hr><p>From: Alex<br>Subject: Current topic<br>Sent: Monday</p><p>Current reply</p>",
+            "<hr><p>From: Alex<br>Sent: &nbsp;<br>Subject: Current topic</p><p>Current reply</p>",
+            "<p>From: Alex<br>Sent: Monday<br>Subject: Current topic</p><p>Current reply</p>",
+            "<blockquote><hr><p>From: Alex<br>Sent: Monday<br>Subject: Example</p></blockquote><p>Current reply</p>",
+            "<p>Current reply</p><!-- <hr><p>From: Alex<br>Sent: Monday<br>Subject: Test</p> --><p>Current follow-up</p>"
+        ] {
+            XCTAssertTrue(try texts(html).contains("Current reply"), html)
+            XCTAssertEqual(ReplyQuotePolicy.markOutlookHistoryForRendering(in: html), html)
+        }
+    }
+
     func testOrdinaryBlockquoteStillTranslates() throws {
         XCTAssertEqual(try texts("<p>Review this quote:</p><blockquote>A literary quote</blockquote><p>My comments</p>"), ["Review this quote:", "A literary quote", "My comments"])
     }

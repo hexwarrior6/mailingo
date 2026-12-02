@@ -2,13 +2,67 @@ import Foundation
 
 /// Excludes quoted history before language detection or any translation engine sees it.
 /// Original HTML and quote bytes remain untouched for the fidelity pipeline.
-enum ReplyQuotePolicy {
+public enum ReplyQuotePolicy {
+    public static let outlookHistoryAttribute = "data-mailingo-outlook-history"
+
     private static let attributePattern = try! NSRegularExpression(
         pattern: #"([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
     )
     private static let attributionPattern = try! NSRegularExpression(
         pattern: #"(?i)^On\s+.+(?:wrote|sent):\s*$"#
     )
+    private static let dividerPattern = try! NSRegularExpression(
+        pattern: #"(?:^|;)\s*border-top\s*:[^;]*\bsolid\b"#
+    )
+    private static let headerParagraph = try! NSRegularExpression(
+        pattern: #"(?i)\A\s*<p(?:\s[^<>]*)?>((?:[^<]|</?(?:a|b|br|em|font|i|o:p|span|strong|u)(?=[\s/>])[^<>]*>)*)</p\s*>"#
+    )
+    private static let headerFields = [
+        ["from", "sent", "subject"],
+        ["from", "sent", "to", "subject"],
+        ["from", "sent", "cc", "subject"],
+        ["from", "sent", "to", "cc", "subject"]
+    ]
+
+    /// Annotates only the WebView copy. The divider is found by the same scan
+    /// that keeps its history out of translation.
+    public static func markOutlookHistoryForRendering(in html: String) -> String {
+        guard html.range(of: "<br", options: .caseInsensitive) != nil,
+              html.range(of: "border-top", options: .caseInsensitive) != nil
+                || html.range(of: "<hr", options: .caseInsensitive) != nil,
+              let scan = try? HTMLTokenizer.scan(in: html, detectOutlookHistory: true),
+              let marker = scan.outlookHistoryMarker else { return html }
+        var rendered = html
+        rendered.insert(contentsOf: " \(outlookHistoryAttribute)", at: marker)
+        return rendered
+    }
+
+    static func isOutlookDivider(name: String, attributes: [String: String]) -> Bool {
+        if name == "hr" { return true }
+        guard name == "div", let style = attributes["style"] else { return false }
+        return dividerPattern.firstMatch(in: style, range: NSRange(style.startIndex..., in: style)) != nil
+    }
+
+    /// Word-generated replies sometimes omit Outlook's IDs. Require a divider
+    /// immediately followed by an ordered header with nonempty field values.
+    static func hasOutlookHeader(in suffix: Substring) -> Bool {
+        let sample = String(suffix.prefix(4096))
+        guard let paragraph = headerParagraph.firstMatch(in: sample, range: NSRange(sample.startIndex..., in: sample)),
+              let range = Range(paragraph.range(at: 1), in: sample) else { return false }
+        let lines = sample[range]
+            .replacingOccurrences(of: #"[\r\n]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)<br(?=[\s/>])[^<>]*>"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"<[^<>]+>"#, with: "", options: .regularExpression)
+            .components(separatedBy: "\n")
+        var labels: [String] = []
+        for line in lines {
+            let text = HTMLEntities.decode(line).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let colon = text.firstIndex(of: ":"),
+                  !text[text.index(after: colon)...].trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+            labels.append(text[..<colon].trimmingCharacters(in: .whitespaces).lowercased())
+        }
+        return headerFields.contains(labels)
+    }
 
     static func attributes(in tag: String) -> [String: String] {
         var values: [String: String] = [:]
@@ -37,7 +91,7 @@ enum ReplyQuotePolicy {
     }
 
     static func currentMessageRuns(in html: String) throws -> [HTMLTokenizer.TextRun] {
-        let runs = try HTMLTokenizer.textRuns(in: html)
+        let runs = try HTMLTokenizer.scan(in: html, detectOutlookHistory: true).runs
         let hasStructuredQuote = runs.contains { $0.isReplyQuote }
         var result: [HTMLTokenizer.TextRun] = []
         var quotedTail = false
