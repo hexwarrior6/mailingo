@@ -40,12 +40,15 @@ echo "  源应用: $APP_PATH"
 echo "  输出目录: $OUTPUT_DIR"
 
 # 1. 代码签名验证与补全（保留 entitlements 权限元数据）
+# 默认用稳定的 "Apple Development" 证书身份，避免 ad-hoc 每版签名不同导致 TCC 授权重置；
+# 本地若想临时退回 ad-hoc，可 SIGN_IDENTITY=- bash Scripts/package-dmg.sh
 APPEX_PATH="$APP_PATH/Contents/PlugIns/MailingoMailExtension.appex"
-echo "🔏 检查代码签名（保留 entitlements）..."
+SIGN_IDENTITY="${SIGN_IDENTITY:-Apple Development}"
+echo "🔏 检查代码签名（签名身份：$SIGN_IDENTITY）..."
 if [ -d "$APPEX_PATH" ]; then
-  codesign --force --preserve-metadata=entitlements,requirements,flags --sign - "$APPEX_PATH" 2>/dev/null || true
+  codesign --force --preserve-metadata=entitlements,requirements,flags --sign "$SIGN_IDENTITY" "$APPEX_PATH" || true
 fi
-codesign --force --preserve-metadata=entitlements,requirements,flags --sign - "$APP_PATH" 2>/dev/null || true
+codesign --force --preserve-metadata=entitlements,requirements,flags --sign "$SIGN_IDENTITY" "$APP_PATH" || true
 
 # 2. 验证 appex 完整性
 if [ -x "$SCRIPT_DIR/verify-appex.sh" ]; then

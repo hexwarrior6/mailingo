@@ -9,6 +9,10 @@ on:
       tag_name:
         description: '已存在的发布版本标签 (例如 v0.1.2)'
         required: true
+      dry_run:
+        description: '只验证构建与签名，不发布 Release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -42,7 +46,21 @@ jobs:
       - name: 生成 Xcode 项目文件
         run: make gen
 
-      - name: 编译 Release 产物 (Ad-hoc 签名)
+      - name: 导入签名证书
+        env:
+          APPLE_DEV_CERT_P12: ${{ secrets.APPLE_DEV_CERT_P12 }}
+          APPLE_DEV_CERT_PASSWORD: ${{ secrets.APPLE_DEV_CERT_PASSWORD }}
+        run: |
+          # 临时钥匙串随 runner 销毁，不会在 GitHub 留存
+          security create-keychain -p "ci-keychain" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "ci-keychain" build.keychain
+          echo "$APPLE_DEV_CERT_P12" | base64 --decode > /tmp/apple_dev_cert.p12
+          security import /tmp/apple_dev_cert.p12 -k build.keychain -P "$APPLE_DEV_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "ci-keychain" build.keychain
+          rm /tmp/apple_dev_cert.p12
+
+      - name: 编译 Release 产物（Apple Development 证书签名）
         run: |
           # 注意：Xcode 16 要求 -derivedDataPath 必须为绝对路径，否则会触发 DVTAssertions 崩溃
           xcodebuild -project Mailingo.xcodeproj \
@@ -51,10 +69,10 @@ jobs:
             -configuration Release \
             -derivedDataPath "${{ github.workspace }}/.build/DerivedData" \
             CODE_SIGN_STYLE="Manual" \
-            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGN_IDENTITY="Apple Development" \
             CODE_SIGNING_REQUIRED=YES \
             CODE_SIGNING_ALLOWED=YES \
-            DEVELOPMENT_TEAM="" \
+            DEVELOPMENT_TEAM="75Q23985G5" \
             build
 
       - name: 校验应用与扩展的实际版本
@@ -79,6 +97,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --checksums .build/dist/checksums.txt
 
       - name: 发布至 GitHub Releases
+        if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
