@@ -8,7 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Email Subject Translation**: Translated email subjects alongside message bodies (cached without invalidating existing HTML or image caches) and displayed original and translated subjects directly above each reading pane.
 - **LLM Thinking Toggle**: Added an "启用思考（推理）" toggle in Translation settings (off by default for faster email translation). Sends `reasoning_effort` for OpenAI-compatible models and `thinking` for DeepSeek models, automatically omitting the parameter if the endpoint rejects it.
+
+### Changed
+- **Framed Reading Layout & Two-Row Header**: Used the native window titlebar (`.navigationTitle` with right-aligned retranslate `⌘R` and language selector) paired with a crisp second action row (`原文 / 译文 / 双语`, `跟随 Mail`, `远程图片`), framing the Apple Mail–style reading view inside a softly shadowed rounded container with aligned 24px reading margins. Moved the Apple Mail–style email header (monogram avatar, bold sender, aligned original/translated subjects, recipient summary, timestamp, and animated `详细信息` drawer) into a Shadow DOM header inside `WKWebView` so it scrolls naturally with long emails. Redesigned collapsed reply-history disclosures into a centered hairline divider with a borderless text toggle (`展开历史邮件` / `收起历史邮件`), smooth height/opacity transitions, gentle scroll anchoring when collapsing from mid-quote, dark mode support, and native overlay scrollbars to prevent horizontal layout shift. Added smooth loading, notice-pill, and WebView reveal transitions. Removed the legacy top-left captured-message dropdown, kept the user's configured translation engine active in Developer Mode by default, defaulted the segment table to collapsed, and renamed internal S0 probe labels to Extension Diagnostics.
 
 ### Fixed
 - **OpenAI-Compatible LLM Compatibility**: Omitted `max_tokens` so GPT-5, o-series, and other OpenAI-compatible models no longer fail with unsupported parameter errors or reasoning-budget starvation on connection tests. Added automatic HTTP 400/422 fallback (cached per endpoint and model) when a provider rejects optional `temperature`, `response_format`, `thinking`, or `reasoning_effort` parameters, and fixed decoding of standard OpenAI error payloads.

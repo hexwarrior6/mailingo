@@ -79,13 +79,26 @@ final class FoldCheck: NSObject, WKNavigationDelegate {
                 if (d) d.querySelector('summary').click();
                 const opens = !d || d.open;
                 if (d) d.querySelector('summary').click();
-                const closes = !d || !d.open;
-                return closed && currentVisible && inlineVisible && oldHidden && opens && closes && !document.body.dataset.untrusted;
+                const closingStarted = !d || !d.open || d.dataset.closing === '1';
+                return closed && currentVisible && inlineVisible && oldHidden && opens && closingStarted && !document.body.dataset.untrusted;
             })()
             """) { result, error in
                 guard error == nil, (result as? Bool) == true else { print("FAIL behavior \(self.cases[self.index].0): \(String(describing: result)) \(String(describing: error))"); exit(1) }
-                print("PASS \(self.cases[self.index].0): default closed, toggle works, current reply visible, email scripts disabled")
-                self.snapshotIfNeeded()
+                let finishCheck = {
+                    webView.evaluateJavaScript("(() => { const d = document.querySelector('details[data-mailingo-quote]'); return !d || !d.open; })()") { closedResult, closedError in
+                        guard closedError == nil, (closedResult as? Bool) == true else {
+                            print("FAIL close finish \(self.cases[self.index].0): \(String(describing: closedResult)) \(String(describing: closedError))")
+                            exit(1)
+                        }
+                        print("PASS \(self.cases[self.index].0): default closed, animated toggle works, current reply visible, email scripts disabled")
+                        self.snapshotIfNeeded()
+                    }
+                }
+                if self.cases[self.index].2 > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: finishCheck)
+                } else {
+                    finishCheck()
+                }
             }
         }
     }

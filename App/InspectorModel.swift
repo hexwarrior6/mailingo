@@ -12,7 +12,7 @@ import TranslationCore
 final class InspectorModel: ObservableObject {
 
     enum EngineChoice: String, CaseIterable, Identifiable {
-        case apple
+        case active
         case marker
         case identity
 
@@ -20,17 +20,9 @@ final class InspectorModel: ObservableObject {
 
         var label: String {
             switch self {
-            case .apple: "Apple 翻译"
+            case .active: "当前引擎"
             case .marker: "标记替换"
             case .identity: "原样返回"
-            }
-        }
-
-        var engine: TranslationEngine {
-            switch self {
-            case .apple: AppleTranslationEngine()
-            case .marker: MarkerTranslationEngine()
-            case .identity: IdentityTranslationEngine()
             }
         }
     }
@@ -40,10 +32,10 @@ final class InspectorModel: ObservableObject {
 
     /// 当前显示的到底是不是真译文。
     ///
-    /// 开发者模式关闭时引擎被强制成 Apple 翻译，所以恒为 true；
-    /// 界面上用它决定右侧标题写「译文 · 目标语言」还是「切片后」。
+    /// 开发者模式关闭时恒使用正式引擎（Apple 或大模型），所以恒为 true；
+    /// 开发者模式下选了「标记替换 / 原样返回」才为 false。
     var isShowingRealTranslation: Bool {
-        !DeveloperMode.isOn || engineChoice == .apple
+        !DeveloperMode.isOn || engineChoice == .active
     }
 
     enum LoadState {
@@ -109,12 +101,99 @@ final class InspectorModel: ObservableObject {
     static let closesWithMailKey = "inspector.closesWithMail"
     static let closesWithMailImmediatelyKey = "inspector.closesWithMailImmediately"
 
-    /// 已捕获的邮件（会话里来回好几封都会在这里，最新在前）。
+    /// 当前邮件的头部元数据（供 Apple Mail 风格的阅读头展示发件人、头像缩写、收件人、时间等）。
+    struct EmailHeaderMetadata: Equatable, Sendable {
+        var senderName: String
+        var senderAddress: String
+        var rawFrom: String
+        var recipientDisplay: String
+        var rawTo: String
+        var rawCc: String
+        var date: Date?
+        var initials: String
+        var messageID: String?
+
+        /// 从已解码的邮件头字段构建展示元数据。
+        static func parse(
+            rawFrom: String,
+            rawTo: String,
+            rawCc: String,
+            date: Date?,
+            messageID: String? = nil
+        ) -> EmailHeaderMetadata {
+            let (senderName, senderAddress) = splitMailbox(rawFrom)
+            let recipientDisplay = formatRecipientSummary(rawTo)
+            return EmailHeaderMetadata(
+                senderName: senderName,
+                senderAddress: senderAddress,
+                rawFrom: rawFrom.trimmingCharacters(in: .whitespacesAndNewlines),
+                recipientDisplay: recipientDisplay,
+                rawTo: rawTo.trimmingCharacters(in: .whitespacesAndNewlines),
+                rawCc: rawCc.trimmingCharacters(in: .whitespacesAndNewlines),
+                date: date,
+                initials: makeInitials(from: senderName.isEmpty ? senderAddress : senderName),
+                messageID: messageID
+            )
+        }
+
+        private static func splitMailbox(_ raw: String) -> (name: String, address: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let open = trimmed.firstIndex(of: "<"),
+                  let close = trimmed[open...].firstIndex(of: ">") else {
+                return (trimmed, trimmed.contains("@") ? trimmed : "")
+            }
+            var name = trimmed[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.count >= 2, name.hasPrefix("\""), name.hasSuffix("\"") {
+                name = String(name.dropFirst().dropLast())
+            }
+            let address = String(trimmed[trimmed.index(after: open)..<close])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (name.isEmpty ? address : name, address)
+        }
+
+        private static func formatRecipientSummary(_ rawTo: String) -> String {
+            let trimmed = rawTo.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            let parts = trimmed.split(separator: ",").map { splitMailbox(String($0)).name }.filter { !$0.isEmpty }
+            return parts.joined(separator: "、")
+        }
+
+        private static func makeInitials(from display: String) -> String {
+            let cleaned = display
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard let firstScalar = cleaned.unicodeScalars.first else { return "?" }
+            // CJK 姓名直接取首字
+            if (0x4E00...0x9FFF).contains(firstScalar.value) || (0x3400...0x4DBF).contains(firstScalar.value) {
+                return String(firstScalar)
+            }
+            let words = cleaned
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            guard let first = words.first?.first else { return String(firstScalar).uppercased() }
+            if words.count >= 2, let last = words.last?.first {
+                return "\(first)\(last)".uppercased()
+            }
+            return String(first).uppercased()
+        }
+    }
+
+    /// 已捕获的邮件（仅用于启动时定位最新邮件与后台补全更完整版本）。
     @Published private(set) var capturedMessages: [StoredMessage] = []
     /// 当前正在看的是哪一封。
     @Published private(set) var currentMessage: StoredMessage?
+    /// 当前邮件标题（兼容直接打开的 `.eml` 文件，不仅仅依赖 `currentMessage`）。
+    @Published private(set) var currentSubject: String = ""
+    /// 当前邮件的头部展示元数据（发件人、收件人、抄送、日期、头像缩写）。
+    @Published private(set) var currentHeader: EmailHeaderMetadata?
+    /// 当前邮件标题的译文；未翻译完成或无标题时为 `nil`。
+    @Published private(set) var translatedSubject: String?
 
-    @Published var engineChoice: EngineChoice = .apple {
+    /// 邮件标题在翻译请求与缓存字典中的保留 ID（正文片段从 0 开始，不冲突，
+    /// 且 `EmailInspector.apply` 只查正文片段 ID，不影响 HTML 保真校验）。
+    static let subjectSegmentID = -1
+
+    @Published var engineChoice: EngineChoice = .active {
         didSet {
             guard oldValue != engineChoice else { return }
             restartTranslation()
@@ -743,12 +822,7 @@ final class InspectorModel: ObservableObject {
         if let newest = capturedMessages.first {
             await load(messageID: newest.id)
         } else {
-            state = .failed("""
-            还没有捕获到任何邮件。
-
-            请在 Mail 里打开一封邮件，点邮件顶部的「翻译」横幅 ——
-            Mail 会把那封邮件交给 Mailingo 的扩展，扩展存好之后这里就能看到。
-            """)
+            state = .idle
         }
     }
 
@@ -838,6 +912,16 @@ final class InspectorModel: ObservableObject {
         guard loadToken == token else { return }
 
         currentMessage = stored
+        currentSubject = stored.subject
+        let parsedHeaders = MIMEHeaders.parse(raw)
+        currentHeader = EmailHeaderMetadata.parse(
+            rawFrom: stored.from,
+            rawTo: MIMEHeaders.decodeRFC2047(MIMEHeaders.value("to", in: parsedHeaders) ?? ""),
+            rawCc: MIMEHeaders.decodeRFC2047(MIMEHeaders.value("cc", in: parsedHeaders) ?? ""),
+            date: stored.date,
+            messageID: stored.id
+        )
+        translatedSubject = nil
         currentInternetMessageID = stored.internetMessageID
         do {
             try await analyze(data: raw, ignoringCache: ignoringCache, token: token)
@@ -858,8 +942,20 @@ final class InspectorModel: ObservableObject {
 
         currentMessage = nil
         currentInternetMessageID = nil
+        currentHeader = nil
+        translatedSubject = nil
         do {
-            try await analyze(data: Data(contentsOf: fileURL), ignoringCache: true, token: token)
+            let data = try Data(contentsOf: fileURL)
+            let headers = MIMEHeaders.parse(data)
+            currentSubject = MIMEHeaders.decodeRFC2047(MIMEHeaders.value("subject", in: headers) ?? "")
+            currentHeader = EmailHeaderMetadata.parse(
+                rawFrom: MIMEHeaders.decodeRFC2047(MIMEHeaders.value("from", in: headers) ?? ""),
+                rawTo: MIMEHeaders.decodeRFC2047(MIMEHeaders.value("to", in: headers) ?? ""),
+                rawCc: MIMEHeaders.decodeRFC2047(MIMEHeaders.value("cc", in: headers) ?? ""),
+                date: nil,
+                messageID: nil
+            )
+            try await analyze(data: data, ignoringCache: true, token: token)
         } catch is CancellationError {
             // 被取代，静默丢弃
         } catch {
@@ -1109,11 +1205,16 @@ final class InspectorModel: ObservableObject {
 
     // MARK: - 翻译
 
-    /// 生效引擎：开发者模式优先用 dev 选择的三件套；否则用用户在设置里
-    /// 选的正式引擎（Apple 或大模型）。旧注释的语义不变——
-    /// 「标记替换 / 原样返回」只是调试用的，不能让正常用户翻出一堆〖0〗。
+    /// 生效引擎：开发者模式下允许临时切到「标记替换 / 原样返回」检查切片；
+    /// 选「当前引擎」（默认）或关闭开发者模式时，始终使用用户在设置里选的正式引擎（Apple 或大模型）。
     private var effectiveEngine: TranslationEngine {
-        if DeveloperMode.isOn { return engineChoice.engine }
+        if DeveloperMode.isOn {
+            switch engineChoice {
+            case .active: break
+            case .marker: return MarkerTranslationEngine()
+            case .identity: return IdentityTranslationEngine()
+            }
+        }
         switch translationEngineChoice {
         case .apple: return AppleTranslationEngine()
         case .llm: return LLMTranslationEngine(configuration: llmConfiguration)
@@ -1162,9 +1263,26 @@ final class InspectorModel: ObservableObject {
     ) async {
         let token = UUID()
         runToken = token
+        translatedSubject = nil
         let segments = analysis.segments
+        let trimmedSubject = currentSubject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subjectSegment: TranslationSegment? = trimmedSubject.isEmpty ? nil : TranslationSegment(
+            id: Self.subjectSegmentID,
+            kind: .heading,
+            sourceText: trimmedSubject,
+            range: trimmedSubject.startIndex..<trimmedSubject.endIndex,
+            coreRange: trimmedSubject.startIndex..<trimmedSubject.endIndex,
+            ancestorTags: ["title"]
+        )
 
-        guard !segments.isEmpty else {
+        // 引擎看不到上下文时，把孤立虚词剔出去（保留原文）——
+        // 翻错比不翻更糟。LLM 有上下文，这类片段交给它翻。
+        let bodySegments = engine.hasFullContext
+            ? segments
+            : segments.filter { !$0.isContextlessOrphan }
+        let engineSegments = (subjectSegment.map { [$0] } ?? []) + bodySegments
+
+        guard !engineSegments.isEmpty else {
             guard runToken == token else { return }
             // `apply` 只可能因被取代而抛；`translate` 本身不抛，就地消化
             guard let applied = try? await applyOffMainThread(translations: [:], to: analysis)
@@ -1173,12 +1291,6 @@ final class InspectorModel: ObservableObject {
             translationStatus = .failed("这封邮件没有提取到可翻译的片段")
             return
         }
-
-        // 引擎看不到上下文时，把孤立虚词剔出去（保留原文）——
-        // 翻错比不翻更糟。LLM 有上下文，这类片段交给它翻。
-        let engineSegments = engine.hasFullContext
-            ? segments
-            : segments.filter { !$0.isContextlessOrphan }
 
         // ── 查缓存 ──────────────────────────────────────────────
         // 身份优先用 Message-ID（同一封邮件的两次交付落到同一个键），
@@ -1202,9 +1314,29 @@ final class InspectorModel: ObservableObject {
             else { return }
             guard runToken == token else { return }
             inspection = applied
+            translatedSubject = cached[Self.subjectSegmentID]
             translationStatus = .idle
             cacheStatus = .hit
             maybeAutoTranslateImages()
+
+            // 兼容旧缓存：正文已命中但尚未存标题译文时，仅补翻标题并回填缓存，
+            // 不浪费额度重翻整封正文，也不必抬高 pipelineVersion 导致图片缓存失效。
+            if let subjectSegment, cached[Self.subjectSegmentID] == nil {
+                if let translatedOnlySubject = try? await engine.translate(
+                    segments: [subjectSegment],
+                    sourceLanguage: sourceLanguage,
+                    targetLanguage: targetLanguage,
+                    progress: { _, _ in }
+                ),
+                   let subjectText = translatedOnlySubject.first(where: { $0.id == Self.subjectSegmentID })?.targetText {
+                    var updated = cached
+                    updated[Self.subjectSegmentID] = subjectText
+                    await TranslationCache.shared.store(cacheKey, sourceHash: sourceHash, translations: updated)
+                    if runToken == token {
+                        translatedSubject = subjectText
+                    }
+                }
+            }
             return
         }
         cacheStatus = ignoringCache ? .bypassed : .missed
@@ -1243,6 +1375,7 @@ final class InspectorModel: ObservableObject {
             let applied = try await applyOffMainThread(translations: translations, to: analysis)
             guard runToken == token else { return }
             inspection = applied
+            translatedSubject = translations[Self.subjectSegmentID]
             translationStatus = .idle
             maybeAutoTranslateImages()
         } catch is CancellationError {

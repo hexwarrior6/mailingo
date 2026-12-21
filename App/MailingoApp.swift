@@ -25,6 +25,7 @@ struct MailingoApp: App {
         }
         .defaultSize(width: 1240, height: 840)
         .windowResizability(.contentMinSize)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: true))
         .commands {
             CommandGroup(replacing: .newItem) {}
             DeveloperModeCommands()
@@ -111,10 +112,10 @@ struct RootView: View {
         if isDeveloperMode {
             TabView {
                 EmailInspectionView(model: model)
-                    .tabItem { Label("邮件解析", systemImage: "doc.text.magnifyingglass") }
+                    .tabItem { Label("邮件", systemImage: "envelope") }
 
                 ProbeLogView()
-                    .tabItem { Label("S0 探针", systemImage: "wrench.and.screwdriver") }
+                    .tabItem { Label("扩展诊断", systemImage: "wrench.and.screwdriver") }
             }
             .padding(.top, 4)
         } else {

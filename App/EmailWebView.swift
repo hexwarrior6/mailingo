@@ -39,11 +39,17 @@ struct EmailWebView: NSViewRepresentable {
     let inlineResources: [String: InlineResource]
     /// 是否允许加载外部（http/https）内容。
     let allowsRemoteContent: Bool
+    /// 随正文一起滚动的 Apple Mail 风格邮件头（通过 Shadow DOM 注入到 WebView 顶部）。
+    var headerPayload: MailHeaderInjector.Payload?
     /// 图片翻译呈现层（nil = 不显示任何角标）。
     var imageTranslation: ImageTranslationPresentation?
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(inlineResources: inlineResources, presentation: imageTranslation)
+        Coordinator(
+            inlineResources: inlineResources,
+            presentation: imageTranslation,
+            headerPayload: headerPayload
+        )
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -58,6 +64,7 @@ struct EmailWebView: NSViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = false
+        webView.wantsLayer = true
 
         context.coordinator.attach(webView)
         return webView
@@ -68,6 +75,7 @@ struct EmailWebView: NSViewRepresentable {
             html: html,
             inlineResources: inlineResources,
             allowsRemoteContent: allowsRemoteContent,
+            headerPayload: headerPayload,
             presentation: imageTranslation
         )
     }
@@ -86,6 +94,9 @@ struct EmailWebView: NSViewRepresentable {
         private var inlineResources: [String: InlineResource]
         /// 图片翻译的呈现层：角标决定按钮文案，results 决定 cid 取哪份图源。
         private var presentation: ImageTranslationPresentation?
+        private var headerPayload: MailHeaderInjector.Payload?
+        private var lastHeaderPayload: MailHeaderInjector.Payload?
+        private var shouldFadeInOnFinish = false
         private weak var webView: WKWebView?
 
         private var currentHTML = ""
@@ -118,9 +129,14 @@ struct EmailWebView: NSViewRepresentable {
         /// 拦截规则是否**已经真正挂到 controller 上**（注意：不是"编译好了"）。
         private var isBlockingInPlace = false
 
-        init(inlineResources: [String: InlineResource], presentation: ImageTranslationPresentation?) {
+        init(
+            inlineResources: [String: InlineResource],
+            presentation: ImageTranslationPresentation?,
+            headerPayload: MailHeaderInjector.Payload?
+        ) {
             self.inlineResources = inlineResources
             self.presentation = presentation
+            self.headerPayload = headerPayload
         }
 
         deinit {
@@ -136,11 +152,13 @@ struct EmailWebView: NSViewRepresentable {
             html: String,
             inlineResources: [String: InlineResource],
             allowsRemoteContent: Bool,
+            headerPayload: MailHeaderInjector.Payload?,
             presentation: ImageTranslationPresentation?
         ) {
             self.currentHTML = html
             self.inlineResources = inlineResources
             self.presentation = presentation
+            self.headerPayload = headerPayload
 
             if appliedRemotePolicy != allowsRemoteContent {
                 appliedRemotePolicy = allowsRemoteContent
@@ -150,6 +168,19 @@ struct EmailWebView: NSViewRepresentable {
             }
 
             reloadIfNeeded()
+
+            // 若仅邮件头变化（如补翻标题完成、翻译状态转圈切换），原地更新不重载页面。
+            // 必须与 WKUserScript 处于同一个 `.defaultClient` 内容世界，否则拿不到
+            // 挂在宿主/window 上的渲染函数（expando 属性不跨 ContentWorld 共享）。
+            if let headerPayload, headerPayload != lastHeaderPayload, loadedRenderedHTML != nil {
+                lastHeaderPayload = headerPayload
+                webView?.evaluateJavaScript(
+                    MailHeaderInjector.updateScript(payload: headerPayload),
+                    in: nil,
+                    in: .defaultClient,
+                    completionHandler: nil
+                )
+            }
         }
 
         // MARK: 加载
@@ -183,9 +214,14 @@ struct EmailWebView: NSViewRepresentable {
             lastSourceHTML = currentHTML
 
             if sameEmail {
-                webView.evaluateJavaScript("[window.scrollX, window.scrollY, " + ReplyQuoteCollapser.expandedStateScript + "]") { [weak self] result, _ in
+                webView.evaluateJavaScript(
+                    "[window.scrollX, window.scrollY, " + ReplyQuoteCollapser.expandedStateScript + "]",
+                    in: nil,
+                    in: .defaultClient
+                ) { [weak self] result in
                     var point = CGPoint.zero
-                    if let array = result as? [Any], array.count == 3,
+                    if case .success(let value) = result,
+                       let array = value as? [Any], array.count == 3,
                        let x = array[0] as? Double, let y = array[1] as? Double {
                         point = CGPoint(x: x, y: y)
                         self?.expandedQuoteIDs = array[2] as? [String] ?? []
@@ -225,16 +261,43 @@ struct EmailWebView: NSViewRepresentable {
             }
 
             let base = basePreparedHTML(from: sourceHTML)
-            let rendered = EmailResponsiveLayout.inject(
-                into: ImageTranslationOverlay.inject(
-                    into: base,
-                    badges: currentBadges
+            let rendered = Self.injectDefaultReadingMargins(
+                into: EmailResponsiveLayout.inject(
+                    into: ImageTranslationOverlay.inject(
+                        into: base,
+                        badges: currentBadges
+                    )
                 )
             )
             cachedPreparedSourceHTML = sourceHTML
             cachedPreparedBadges = currentBadges
             cachedPreparedHTML = rendered
             return rendered
+        }
+
+        /// 为未自行声明 `body` 边距的普通邮件提供与邮件头对齐的 24px 左右留白
+        ///（无 `!important` 且插在 `<head>` 最前，营销/票据邮件自带的 `margin: 0` 会自然覆盖）。
+        private static func injectDefaultReadingMargins(into html: String) -> String {
+            let marker = "id=\"mailingo-reading-margin\""
+            guard !html.contains(marker) else { return html }
+            let styleTag = "<style \(marker)>body { margin: 18px 24px 24px; }</style>"
+
+            if let headOpen = html.range(of: #"<head\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+                var out = html
+                out.insert(contentsOf: styleTag, at: headOpen.upperBound)
+                return out
+            }
+            if let htmlOpen = html.range(of: #"<html\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+                var out = html
+                out.insert(contentsOf: "<head>\(styleTag)</head>", at: htmlOpen.upperBound)
+                return out
+            }
+            if let doctype = html.range(of: #"<!doctype\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+                var out = html
+                out.insert(contentsOf: styleTag, at: doctype.upperBound)
+                return out
+            }
+            return styleTag + html
         }
 
         /// 执行一次渲染副本加载。加载时**重新推导**注入结果 ——
@@ -248,12 +311,25 @@ struct EmailWebView: NSViewRepresentable {
             // at document end so folding does not wait for remote images to load.
             let controller = webView.configuration.userContentController
             controller.removeAllUserScripts()
+            if let headerPayload {
+                lastHeaderPayload = headerPayload
+                controller.addUserScript(WKUserScript(
+                    source: MailHeaderInjector.script(payload: headerPayload),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true,
+                    in: .defaultClient
+                ))
+            }
             controller.addUserScript(WKUserScript(
                 source: ReplyQuoteCollapser.script(expandedIDs: expandedQuoteIDs),
                 injectionTime: .atDocumentEnd,
                 forMainFrameOnly: true,
                 in: .defaultClient
             ))
+            shouldFadeInOnFinish = (point == nil)
+            if shouldFadeInOnFinish {
+                webView.alphaValue = 0
+            }
             webView.loadHTMLString(renderedToLoad, baseURL: nil)
         }
 
@@ -387,10 +463,42 @@ struct EmailWebView: NSViewRepresentable {
         /// didFinish 后 WebKit 可能还有一拍布局 —— 下一轮主循环再校准一次。
         /// （滚动读写走 evaluateJavaScript —— 页面 JS 禁用时它依然可用，公开 API。）
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            webView.evaluateJavaScript(ReplyQuoteCollapser.script(expandedIDs: expandedQuoteIDs)) { [weak self] _, error in
-                if let error { NSLog("[Mailingo] 引用折叠失败：%@", error.localizedDescription) }
-                self?.applyScrollRestore()
-                self?.scheduleScrollRestoration()
+            let fadeIn = shouldFadeInOnFinish
+            shouldFadeInOnFinish = false
+            let runCollapse = { [weak self] in
+                guard let self else { return }
+                // 必须与 WKUserScript 处于同一个 `.defaultClient` 内容世界。
+                webView.evaluateJavaScript(
+                    ReplyQuoteCollapser.script(expandedIDs: self.expandedQuoteIDs),
+                    in: nil,
+                    in: .defaultClient
+                ) { [weak self] result in
+                    if case .failure(let error) = result {
+                        NSLog("[Mailingo] 引用折叠失败：%@", error.localizedDescription)
+                    }
+                    self?.applyScrollRestore()
+                    self?.scheduleScrollRestoration()
+                    if fadeIn {
+                        NSAnimationContext.runAnimationGroup { context in
+                            context.duration = 0.20
+                            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                            webView.animator().alphaValue = 1
+                        }
+                    } else if webView.alphaValue < 1 {
+                        webView.alphaValue = 1
+                    }
+                }
+            }
+            if let headerPayload {
+                webView.evaluateJavaScript(
+                    MailHeaderInjector.script(payload: headerPayload),
+                    in: nil,
+                    in: .defaultClient
+                ) { _ in
+                    runCollapse()
+                }
+            } else {
+                runCollapse()
             }
         }
 

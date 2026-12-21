@@ -28,6 +28,14 @@ extension Notification.Name {
 /// 不用它的时候不占内存，没必要再牺牲菜单栏。
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
+    override init() {
+        super.init()
+        // 仅在 Mailingo 进程域内强制启用原生悬浮滚动条（不影响系统全局或其他 App）。
+        // 避免用户接外接鼠标或「显示滚动条 = 始终」时，展开/收起历史邮件导致
+        // WKWebView 右侧突然出现 15px 经典滚动条、把整封邮件往左挤动。
+        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 「Mail 到前台 → 我们的窗口也提到最前」。
         // 挂观察者本身不需要权限，是否生效由设置里的开关决定。
