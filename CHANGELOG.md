@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **OpenAI-Compatible LLM Compatibility**: Omitted `max_tokens` so GPT-5, o-series, and other OpenAI-compatible models no longer fail with unsupported parameter errors or reasoning-budget starvation on connection tests. Added automatic HTTP 400/422 fallback (cached per endpoint and model) when a provider rejects optional `temperature`, `response_format`, `thinking`, or `reasoning_effort` parameters, and fixed decoding of standard OpenAI error payloads.
+- **Full-Bleed Poster Margins**: Automatically dropped the injected default `body` reading margins (and header bottom gap) when an email's dominant top-level wrapper already provides a non-white full-bleed background and inner horizontal spacing, eliminating the white border around poster/newsletter layouts while keeping 24px margins on text emails and respecting sender-defined `body` margins.
 - Recognize quoted history in Outlook replies that use a divider and embedded message headers, excluding it from translation and collapsing it by default.
 
 ## [0.1.4] - 2026-11-14
