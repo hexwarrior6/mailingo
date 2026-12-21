@@ -44,7 +44,7 @@ echo "  输出目录: $OUTPUT_DIR"
 # 本地若想临时退回 ad-hoc，可 SIGN_IDENTITY=- bash Scripts/package-dmg.sh
 APPEX_PATH="$APP_PATH/Contents/PlugIns/MailingoMailExtension.appex"
 SIGN_IDENTITY="${SIGN_IDENTITY:-Apple Development}"
-echo "🔏 检查代码签名（签名身份：$SIGN_IDENTITY）..."
+echo "🔏 检查代码签名（签名身份：${SIGN_IDENTITY}）..."
 if [ -d "$APPEX_PATH" ]; then
   codesign --force --preserve-metadata=entitlements,requirements,flags --sign "$SIGN_IDENTITY" "$APPEX_PATH" || true
 fi
