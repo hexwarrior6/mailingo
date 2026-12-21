@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
-- **Email Subject Translation**: Translated email subjects alongside message bodies (cached without invalidating existing HTML or image caches) and displayed original and translated subjects directly above each reading pane.
+- **Email Subject Translation**: Translated email subjects alongside message bodies (cached without invalidating existing HTML or image caches) and displayed original and translated subjects in the Apple Mail–style header of each reading pane.
 - **LLM Thinking Toggle**: Added an "启用思考（推理）" toggle in Translation settings (off by default for faster email translation). Sends `reasoning_effort` for OpenAI-compatible models and `thinking` for DeepSeek models, automatically omitting the parameter if the endpoint rejects it.
 
 ### Changed
