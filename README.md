@@ -14,13 +14,13 @@
 2. Quit Apple Mail with **⌘Q** and reopen it. In **Mail → Settings → Extensions**, enable **Mailingo**.
 3. Open a message and click **翻译** (Translate) in its banner. The translation opens in a separate window so you can keep the original in view.
 
-The release app is ad-hoc signed. If macOS blocks the first launch, verify the download against the release's `checksums.txt`. You can then clear quarantine for the app with `xattr -dr com.apple.quarantine /Applications/Mailingo.app`.
+The release app is not notarized by Apple. If macOS blocks the first launch, verify the download against the release's `checksums.txt`. You can then clear quarantine for the app with `xattr -dr com.apple.quarantine /Applications/Mailingo.app`.
 
 ## How it works
 
-- Translates message text while keeping HTML tables, links, styles and inline attachments in place. Remote images stay blocked until you choose to load them.
-- Folds quoted replies and caches translations locally so you can revisit a message without translating it again.
-- Uses Apple Translation by default. It may ask to download a language pack. The developer settings also support an OpenAI-compatible text endpoint and optional cloud image translation.
+- Translates message subjects and bodies while keeping HTML tables, links, styles and inline attachments in place. Full-bleed poster and newsletter layouts drop default side margins, while text emails keep comfortable reading margins. Remote images stay blocked until you choose to load them.
+- Folds quoted replies with smooth animations and caches translations locally so you can revisit a message without translating it again.
+- Uses Apple Translation by default. It may ask to download a language pack. Settings also support OpenAI-compatible text endpoints (including GPT-5 and a thinking toggle) and optional cloud image translation.
 
 ## Where email data goes
 
