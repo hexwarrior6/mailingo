@@ -163,12 +163,14 @@ final class InspectorModel: ObservableObject {
             baseURL: Self.setting(Self.llmBaseURLKey).flatMap(URL.init(string:))
                 ?? LLMTranslationConfiguration.deepSeekTemplate.baseURL,
             apiKey: KeychainStore.mailingo.get(Self.llmAPIKeyAccount) ?? "",
-            model: Self.setting(Self.llmModelKey) ?? LLMTranslationConfiguration.deepSeekTemplate.model
+            model: Self.setting(Self.llmModelKey) ?? LLMTranslationConfiguration.deepSeekTemplate.model,
+            thinkingEnabled: UserDefaults.standard.bool(forKey: Self.llmThinkingEnabledKey)
         )
     }
 
     static let llmBaseURLKey = "llm.baseURL"
     static let llmModelKey = "llm.model"
+    static let llmThinkingEnabledKey = "llm.thinkingEnabled"
     static let llmAPIKeyAccount = "llm.apiKey"
 
     /// 读设置里的字符串；空串 / 纯空白视为未填写（用户清空过的字段

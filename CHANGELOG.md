@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **LLM Thinking Toggle**: Added an "启用思考（推理）" toggle in Translation settings (off by default for faster email translation). Sends `reasoning_effort` for OpenAI-compatible models and `thinking` for DeepSeek models, automatically omitting the parameter if the endpoint rejects it.
+
 ### Fixed
+- **OpenAI-Compatible LLM Compatibility**: Omitted `max_tokens` so GPT-5, o-series, and other OpenAI-compatible models no longer fail with unsupported parameter errors or reasoning-budget starvation on connection tests. Added automatic HTTP 400/422 fallback (cached per endpoint and model) when a provider rejects optional `temperature`, `response_format`, `thinking`, or `reasoning_effort` parameters, and fixed decoding of standard OpenAI error payloads.
 - Recognize quoted history in Outlook replies that use a divider and embedded message headers, excluding it from translation and collapsing it by default.
 
 ## [0.1.4] - 2026-11-14

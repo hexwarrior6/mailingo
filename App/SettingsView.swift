@@ -346,6 +346,7 @@ private struct TranslationSettingsView: View {
     /// 字段留空时回退 DeepSeek 官方模板 —— 用户必填的只有一把 Key。
     @AppStorage(InspectorModel.llmBaseURLKey) private var llmBaseURL = ""
     @AppStorage(InspectorModel.llmModelKey) private var llmModel = ""
+    @AppStorage(InspectorModel.llmThinkingEnabledKey) private var llmThinkingEnabled = false
     @State private var llmAPIKeyDraft = ""
     @State private var llmMessage: String?
     @State private var isTestingConnection = false
@@ -363,6 +364,14 @@ private struct TranslationSettingsView: View {
                         for: InspectorModel.llmAPIKeyAccount
                     )
                 }
+
+            Toggle("启用思考（推理）", isOn: $llmThinkingEnabled)
+            Text(llmThinkingEnabled
+                 ? "已开启：向支持推理的模型请求启用思考，译文语境可能更准，但耗时和 token 消耗会增加；不支持该参数的模型会自动忽略。"
+                 : "已关闭（推荐）：向支持推理的模型请求关闭思考，加快翻译速度并节省 token；不支持关闭思考的模型会自动回退。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 10) {
                 Button("测试连接") {
