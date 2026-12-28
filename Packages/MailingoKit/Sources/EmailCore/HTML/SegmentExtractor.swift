@@ -50,6 +50,7 @@ enum SegmentExtractor {
         var segments: [TranslationSegment] = []
 
         for (index, run) in runs.enumerated() {
+            if run.isHiddenPreheader { continue }
             let raw = html[run.range]
 
             // ── 去掉前后空白：空白必须留在原位，不能交给翻译引擎
@@ -58,8 +59,9 @@ enum SegmentExtractor {
                   let lastNonWS = raw.lastIndex(where: { !$0.isWhitespace }) else { continue }
             let coreRange = firstNonWS..<raw.index(after: lastNonWS)
 
-            let decoded = HTMLEntities.decode(String(raw[coreRange]))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let decoded = sanitizeInvisiblePadding(
+                HTMLEntities.decode(String(raw[coreRange]))
+            )
 
             guard shouldTranslate(decoded) else { continue }
 
@@ -110,6 +112,51 @@ enum SegmentExtractor {
         guard !normalized.isEmpty, normalized.count <= 10 else { return false }
         guard normalized.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
         return orphanTokens.contains(normalized)
+    }
+
+    // MARK: - 不可见填充清洗
+
+    /// 营销邮件常在预览摘要或隐藏节点末尾填充数百个不可见字符
+    /// （如 `&#8199;&#847; ` / `&shy;` / `&zwnj;` / 零宽空格）来挤掉收件箱预览。
+    /// 直接送给小参数 LLM 会导致复读退化或段落编号错位，因此提取文本时剥离这些噪音，
+    /// 同时保留正文里的常规空格、单次 `&nbsp;` 和 emoji 内部 ZWJ（U+200D）。
+    private static let invisiblePaddingScalars: Set<UInt32> = [
+        0x00AD, // SOFT HYPHEN (&shy;)
+        0x034F, // COMBINING GRAPHEME JOINER (&#847;)
+        0x200B, // ZERO WIDTH SPACE
+        0x200C, // ZERO WIDTH NON-JOINER (&zwnj;)
+        0x2060, // WORD JOINER
+        0xFEFF  // ZERO WIDTH NO-BREAK SPACE / BOM
+    ]
+
+    private static let figureSpaceRunPattern = try! NSRegularExpression(
+        pattern: #"(?:\u2007[\s\u00A0]*){2,}"#
+    )
+
+    private static let edgeTrimSet: CharacterSet = {
+        var set = CharacterSet.whitespacesAndNewlines
+        set.insert(charactersIn: "\u{00A0}\u{2007}\u{200D}")
+        return set
+    }()
+
+    static func sanitizeInvisiblePadding(_ text: String) -> String {
+        var filteredScalars = String.UnicodeScalarView()
+        filteredScalars.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if !invisiblePaddingScalars.contains(scalar.value) {
+                filteredScalars.append(scalar)
+            }
+        }
+        var cleaned = String(filteredScalars)
+        if cleaned.contains("\u{2007}") {
+            let fullRange = NSRange(cleaned.startIndex..., in: cleaned)
+            cleaned = figureSpaceRunPattern.stringByReplacingMatches(
+                in: cleaned,
+                range: fullRange,
+                withTemplate: " "
+            )
+        }
+        return cleaned.trimmingCharacters(in: edgeTrimSet)
     }
 
     // MARK: - 基本过滤

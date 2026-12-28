@@ -1,5 +1,6 @@
 import EmailCore
 import Foundation
+import os
 
 /// LLM 引擎的连接配置。字段都会进设置界面，由用户填写；
 /// API Key 在钥匙串里，这里只携带明文（引擎请求时用）。
@@ -9,7 +10,8 @@ public struct LLMTranslationConfiguration: Sendable {
     public var baseURL: URL
     public var apiKey: String
     public var model: String
-    /// 单次请求超时。大模型出首字可能要几秒，整段 JSON 出完更久。
+    /// 单次请求的空闲/等待超时（秒）。流式模式下这是首字节和块间空闲超时，
+    /// 正常生成不会被长文本打断，一旦上游静默卡死可在几十秒内自动重试。
     public var timeout: TimeInterval
     /// 是否启用模型思考（推理）。翻译场景默认关闭以降低延迟与 token 消耗；
     /// 服务商/模型不支持对应参数时，引擎会自动剥离并回退默认行为。
@@ -19,7 +21,7 @@ public struct LLMTranslationConfiguration: Sendable {
         baseURL: URL,
         apiKey: String,
         model: String,
-        timeout: TimeInterval = 90,
+        timeout: TimeInterval = 45,
         thinkingEnabled: Bool = false
     ) {
         self.baseURL = baseURL
@@ -66,8 +68,19 @@ public struct LLMTranslationEngine: TranslationEngine {
 
     // MARK: - 构造
 
+    private static let trace = Logger(subsystem: "com.zhuyuhao.Mailingo", category: "llm")
+
+    /// 复用的共享 ephemeral 会话：避免每次计算 `effectiveEngine` 都新建并泄漏 URLSession，
+    /// 同时允许同主机的 HTTP/2 连接复用；单次超时由每个 `URLRequest.timeoutInterval` 独立控制。
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 300
+        return URLSession(configuration: config)
+    }()
+
     public let configuration: LLMTranslationConfiguration
-    /// 测试注入点：真机用默认的 ephemeral session（不共享 Cookie/缓存）。
+    /// 测试注入点：真机复用 `sharedSession`（不共享 Cookie/磁盘缓存）。
     private let session: URLSession
     /// 429 / 5xx / 坏 JSON 的重试间隔。测试里传 0.01 避免真睡。
     private let retryDelay: TimeInterval
@@ -75,14 +88,7 @@ public struct LLMTranslationEngine: TranslationEngine {
     public init(configuration: LLMTranslationConfiguration, session: URLSession? = nil, retryDelay: TimeInterval = 1.5) {
         self.configuration = configuration
         self.retryDelay = retryDelay
-        if let session {
-            self.session = session
-        } else {
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = configuration.timeout
-            config.timeoutIntervalForResource = configuration.timeout * 2
-            self.session = URLSession(configuration: config)
-        }
+        self.session = session ?? Self.sharedSession
     }
 
     public func availability(source: Locale.Language?, target: Locale.Language) async -> TranslationAvailability {
@@ -108,18 +114,36 @@ public struct LLMTranslationEngine: TranslationEngine {
         }
 
         let chunks = Self.chunk(segments, limit: Self.chunkCharacterLimit)
+        let totalChars = segments.reduce(0) { $0 + $1.sourceText.count }
+        let host = configuration.baseURL.host ?? "unknown"
+        let started = Date()
+        Self.trace.notice(
+            "translate start model=\(configuration.model, privacy: .public) host=\(host, privacy: .public) segments=\(segments.count) chunks=\(chunks.count) chars=\(totalChars) thinking=\(configuration.thinkingEnabled)"
+        )
+
         var collected: [Int: String] = [:]
         var completed = 0
 
-        for chunk in chunks {
+        for (index, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
-            let translations = try await translateChunk(chunk, source: sourceLanguage, target: targetLanguage)
+            let translations = try await translateChunk(
+                chunk,
+                chunkIndex: index + 1,
+                chunkCount: chunks.count,
+                source: sourceLanguage,
+                target: targetLanguage
+            )
             for (id, text) in translations where collected[id] == nil {
                 collected[id] = text
             }
             completed += chunk.count
             progress(completed, segments.count)
         }
+
+        let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+        Self.trace.notice(
+            "translate done model=\(configuration.model, privacy: .public) matched=\(collected.count)/\(segments.count) elapsed=\(elapsedMs)ms"
+        )
 
         // 与 Apple 引擎同一约定：按 id 装配，缺失的回退原文，顺序与入参一致。
         return segments.map { segment in
@@ -133,7 +157,12 @@ public struct LLMTranslationEngine: TranslationEngine {
     public func verifyConnection() async throws -> String {
         let messages = [ChatMessage(role: "user", content: "请只回复两个字：成功")]
         let response = try await withRetry {
-            try await sendWithCompatibilityFallback(messages: messages, expectsJSONObject: false)
+            try await sendWithCompatibilityFallback(
+                messages: messages,
+                expectsJSONObject: false,
+                expectsStream: false,
+                maxContentCharacters: 4_000
+            )
         }
         guard let content = response.choices?.first?.message?.content,
               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -171,26 +200,43 @@ public struct LLMTranslationEngine: TranslationEngine {
 
     private func translateChunk(
         _ chunk: [TranslationSegment],
+        chunkIndex: Int,
+        chunkCount: Int,
         source: Locale.Language?,
         target: Locale.Language
     ) async throws -> [(Int, String)] {
+        let chunkChars = chunk.reduce(0) { $0 + $1.sourceText.count }
+        // 防止小模型陷入无限复读（例如重复空白/填充符）占满整条输出预算：
+        // 正常 JSON 译文长度远低于原文 6 倍 + 8KB。
+        let maxContentChars = max(24_000, chunkChars * 6 + 8_000)
         let messages = [
             ChatMessage(role: "system", content: Self.systemPrompt),
             ChatMessage(role: "user", content: try Self.userPayload(chunk: chunk, source: source, target: target))
         ]
-        // 「请求 + 解析」整体进重试：429/5xx/传输失败/模型偶发输出残缺 JSON，
+        // 「请求 + 解析」整体进重试：429/5xx/传输失败/超时/模型偶发输出残缺 JSON，
         // 重试一次常常就好了；仍失败才把真实原因抛给调用方。
         return try await withRetry {
-            let response = try await sendWithCompatibilityFallback(messages: messages, expectsJSONObject: true)
+            let started = Date()
+            let response = try await sendWithCompatibilityFallback(
+                messages: messages,
+                expectsJSONObject: true,
+                expectsStream: true,
+                maxContentCharacters: maxContentChars
+            )
             let content = response.choices?.first?.message?.content ?? ""
+            let finishReason = response.choices?.first?.finish_reason ?? "unknown"
             if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // 空正文多半是输出被截断（finish_reason=length）——带上原因便于定位
                 throw Retryable(underlying: TranslationEngineError.engineFailed(
-                    "模型返回了空内容（finish_reason=\(response.choices?.first?.finish_reason ?? "unknown")）"
+                    "模型返回了空内容（finish_reason=\(finishReason)）"
                 ))
             }
             switch Self.parseTranslations(from: content) {
             case .success(let translations):
+                let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+                Self.trace.notice(
+                    "chunk \(chunkIndex)/\(chunkCount) ok segs=\(chunk.count) inChars=\(chunkChars) outChars=\(content.count) finish=\(finishReason, privacy: .public) elapsed=\(elapsedMs)ms"
+                )
                 return translations
             case .failure(let error):
                 throw Retryable(underlying: error)
@@ -268,6 +314,19 @@ public struct LLMTranslationEngine: TranslationEngine {
         let response_format: ResponseFormat?
         let thinking: Thinking?
         let reasoning_effort: String?
+        let stream: Bool?
+    }
+
+    private struct StreamChunk: Decodable {
+        struct Choice: Decodable {
+            struct Delta: Decodable {
+                let content: String?
+            }
+            let delta: Delta?
+            let finish_reason: String?
+        }
+        let choices: [Choice]?
+        let error: APIErrorEnvelope.Detail?
     }
 
     struct APIErrorEnvelope: Decodable {
@@ -297,6 +356,7 @@ public struct LLMTranslationEngine: TranslationEngine {
         case responseFormat = "response_format"
         case thinking
         case reasoningEffort = "reasoning_effort"
+        case stream
     }
 
     struct RequestOptions: Equatable, Sendable {
@@ -304,6 +364,7 @@ public struct LLMTranslationEngine: TranslationEngine {
         var includeResponseFormat: Bool
         var includeThinking: Bool
         var includeReasoningEffort: Bool
+        var includeStream: Bool
 
         mutating func disable(_ parameter: OptionalParameter) {
             switch parameter {
@@ -311,6 +372,7 @@ public struct LLMTranslationEngine: TranslationEngine {
             case .responseFormat: includeResponseFormat = false
             case .thinking: includeThinking = false
             case .reasoningEffort: includeReasoningEffort = false
+            case .stream: includeStream = false
             }
         }
 
@@ -320,6 +382,7 @@ public struct LLMTranslationEngine: TranslationEngine {
             case .responseFormat: return includeResponseFormat
             case .thinking: return includeThinking
             case .reasoningEffort: return includeReasoningEffort
+            case .stream: return includeStream
             }
         }
     }
@@ -362,7 +425,7 @@ public struct LLMTranslationEngine: TranslationEngine {
         model.lowercased().contains("deepseek")
     }
 
-    private func defaultRequestOptions(expectsJSONObject: Bool) -> RequestOptions {
+    private func defaultRequestOptions(expectsJSONObject: Bool, expectsStream: Bool) -> RequestOptions {
         let skipped = Self.compatibilityStore.unsupportedParameters(for: compatibilityKey)
         let usesThinking = Self.usesThinkingObject(forModel: configuration.model)
         return RequestOptions(
@@ -370,7 +433,8 @@ public struct LLMTranslationEngine: TranslationEngine {
             includeTemperature: !configuration.thinkingEnabled && !skipped.contains(.temperature),
             includeResponseFormat: expectsJSONObject && !skipped.contains(.responseFormat),
             includeThinking: usesThinking && !skipped.contains(.thinking),
-            includeReasoningEffort: !usesThinking && !skipped.contains(.reasoningEffort)
+            includeReasoningEffort: !usesThinking && !skipped.contains(.reasoningEffort),
+            includeStream: expectsStream && !skipped.contains(.stream)
         )
     }
 
@@ -380,6 +444,7 @@ public struct LLMTranslationEngine: TranslationEngine {
     ) throws -> URLRequest {
         var request = URLRequest(url: Self.endpoint(baseURL: configuration.baseURL))
         request.httpMethod = "POST"
+        request.timeoutInterval = configuration.timeout
         request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(
@@ -389,7 +454,8 @@ public struct LLMTranslationEngine: TranslationEngine {
                 temperature: options.includeTemperature ? 0.3 : nil,
                 response_format: options.includeResponseFormat ? ResponseFormat(type: "json_object") : nil,
                 thinking: options.includeThinking ? Thinking(type: configuration.thinkingEnabled ? "enabled" : "disabled") : nil,
-                reasoning_effort: options.includeReasoningEffort ? (configuration.thinkingEnabled ? "medium" : "none") : nil
+                reasoning_effort: options.includeReasoningEffort ? (configuration.thinkingEnabled ? "medium" : "none") : nil,
+                stream: options.includeStream ? true : nil
             )
         )
         return request
@@ -426,7 +492,11 @@ public struct LLMTranslationEngine: TranslationEngine {
             do {
                 return try await operation()
             } catch let retryable as Retryable {
-                if attempt >= 2 { throw retryable.underlying }
+                if attempt >= 2 {
+                    Self.trace.error("LLM request failed after \(attempt) attempts: \(String(describing: retryable.underlying), privacy: .public)")
+                    throw retryable.underlying
+                }
+                Self.trace.notice("LLM request retryable error on attempt \(attempt), retrying: \(String(describing: retryable.underlying), privacy: .public)")
                 try? await Task.sleep(for: .seconds(retryDelay))
                 try Task.checkCancellation()
             }
@@ -436,19 +506,22 @@ public struct LLMTranslationEngine: TranslationEngine {
     /// 发送请求；若服务商因可选参数不兼容返回 400/422，按参数逐项剥离并缓存后立即重发。
     private func sendWithCompatibilityFallback(
         messages: [ChatMessage],
-        expectsJSONObject: Bool
+        expectsJSONObject: Bool,
+        expectsStream: Bool,
+        maxContentCharacters: Int
     ) async throws -> ChatCompletionResponse {
-        var options = defaultRequestOptions(expectsJSONObject: expectsJSONObject)
+        var options = defaultRequestOptions(expectsJSONObject: expectsJSONObject, expectsStream: expectsStream)
         let key = compatibilityKey
 
         while true {
             let request = try chatRequest(messages: messages, options: options)
             do {
-                return try await sendOnce(request, options: options)
+                return try await sendOnce(request, options: options, maxContentCharacters: maxContentCharacters)
             } catch let error as UnsupportedParameterError {
                 guard options.includes(error.parameter) else {
                     throw TranslationEngineError.engineFailed("服务商拒绝了参数 \(error.parameter.rawValue)")
                 }
+                Self.trace.notice("compatibility strip param=\(error.parameter.rawValue, privacy: .public) model=\(configuration.model, privacy: .public)")
                 options.disable(error.parameter)
                 Self.compatibilityStore.markUnsupported(error.parameter, for: key)
                 try Task.checkCancellation()
@@ -456,27 +529,72 @@ public struct LLMTranslationEngine: TranslationEngine {
         }
     }
 
-    private func sendOnce(_ request: URLRequest, options: RequestOptions) async throws -> ChatCompletionResponse {
-        let data: Data
+    private func sendOnce(
+        _ request: URLRequest,
+        options: RequestOptions,
+        maxContentCharacters: Int
+    ) async throws -> ChatCompletionResponse {
+        let started = Date()
+        let asyncBytes: URLSession.AsyncBytes
         let httpResponse: HTTPURLResponse
         do {
-            let (payload, response) = try await session.data(for: request)
-            data = payload
+            let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw TranslationEngineError.engineFailed("服务商返回了非 HTTP 响应")
             }
+            asyncBytes = bytes
             httpResponse = http
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as TranslationEngineError {
             throw error
         } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+                throw CancellationError()
+            }
             // 传输层失败（超时、断网）—— 可重试
+            throw Retryable(underlying: TranslationEngineError.engineFailed("网络请求失败：\(error.localizedDescription)"))
+        }
+
+        let ttfbMs = Int(Date().timeIntervalSince(started) * 1000)
+        let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+
+        if (200..<300).contains(httpResponse.statusCode), contentType.contains("text/event-stream") {
+            let streamed = try await collectSSEStream(
+                asyncBytes,
+                maxContentCharacters: maxContentCharacters
+            )
+            let totalMs = Int(Date().timeIntervalSince(started) * 1000)
+            Self.trace.notice(
+                "SSE complete status=\(httpResponse.statusCode) ttfb=\(ttfbMs)ms total=\(totalMs)ms chars=\(streamed.choices?.first?.message?.content?.count ?? 0) finish=\(streamed.choices?.first?.finish_reason ?? "unknown", privacy: .public)"
+            )
+            return streamed
+        }
+
+        let data: Data
+        do {
+            data = try await collectData(asyncBytes)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+                throw CancellationError()
+            }
             throw Retryable(underlying: TranslationEngineError.engineFailed("网络请求失败：\(error.localizedDescription)"))
         }
 
         switch httpResponse.statusCode {
         case 200..<300:
             do {
-                return try decode(data)
+                let decoded = try decode(data)
+                Self.trace.notice(
+                    "HTTP complete status=\(httpResponse.statusCode) ttfb=\(ttfbMs)ms bytes=\(data.count)"
+                )
+                return decoded
+            } catch let error as TranslationEngineError {
+                throw error
             } catch {
                 // 200 但内容不可解析 —— 模型偶发输出残缺，值得重试一次
                 throw Retryable(underlying: TranslationEngineError.engineFailed("模型返回内容无法解析：\(Self.prefix(data))"))
@@ -497,6 +615,122 @@ public struct LLMTranslationEngine: TranslationEngine {
         default:
             throw TranslationEngineError.engineFailed("HTTP \(httpResponse.statusCode)：\(Self.apiErrorMessage(data) ?? Self.prefix(data))")
         }
+    }
+
+    private func collectData(_ asyncBytes: URLSession.AsyncBytes) async throws -> Data {
+        var data = Data()
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            data.append(byte)
+        }
+        return data
+    }
+
+    private func collectSSEStream(
+        _ asyncBytes: URLSession.AsyncBytes,
+        maxContentCharacters: Int
+    ) async throws -> ChatCompletionResponse {
+        var content = ""
+        var finishReason: String?
+        var lineBuffer = Data()
+        let decoder = JSONDecoder()
+
+        do {
+            for try await byte in asyncBytes {
+                try Task.checkCancellation()
+                if byte == 0x0A { // '\n'
+                    if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+                    let line = String(decoding: lineBuffer, as: UTF8.self)
+                    lineBuffer.removeAll(keepingCapacity: true)
+                    if try consumeSSELine(
+                        line,
+                        decoder: decoder,
+                        content: &content,
+                        finishReason: &finishReason,
+                        maxContentCharacters: maxContentCharacters
+                    ) {
+                        break
+                    }
+                } else {
+                    lineBuffer.append(byte)
+                }
+            }
+            if !lineBuffer.isEmpty {
+                if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+                let line = String(decoding: lineBuffer, as: UTF8.self)
+                _ = try consumeSSELine(
+                    line,
+                    decoder: decoder,
+                    content: &content,
+                    finishReason: &finishReason,
+                    maxContentCharacters: maxContentCharacters
+                )
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let retryable as Retryable {
+            throw retryable
+        } catch let error as TranslationEngineError {
+            throw error
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+                throw CancellationError()
+            }
+            throw Retryable(underlying: TranslationEngineError.engineFailed("流式响应中断：\(error.localizedDescription)"))
+        }
+
+        return ChatCompletionResponse(
+            choices: [
+                .init(
+                    message: .init(content: content),
+                    finish_reason: finishReason
+                )
+            ],
+            error: nil
+        )
+    }
+
+    /// 处理单行 SSE 数据；返回 `true` 表示收到 `[DONE]`。
+    private func consumeSSELine(
+        _ rawLine: String,
+        decoder: JSONDecoder,
+        content: inout String,
+        finishReason: inout String?,
+        maxContentCharacters: Int
+    ) throws -> Bool {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix(":") else { return false }
+        guard trimmed.hasPrefix("data:") else { return false }
+
+        let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if payload == "[DONE]" { return true }
+        guard !payload.isEmpty, let data = payload.data(using: .utf8) else { return false }
+
+        let chunk: StreamChunk
+        do {
+            chunk = try decoder.decode(StreamChunk.self, from: data)
+        } catch {
+            // 部分兼容代理会夹杂非标准心跳事件，忽略非 JSON / 无关帧；若整段最终无正文会触发外层重试
+            return false
+        }
+        if let apiError = chunk.error {
+            throw TranslationEngineError.engineFailed(apiError.message ?? "服务商返回了错误")
+        }
+        if let choice = chunk.choices?.first {
+            if let piece = choice.delta?.content, !piece.isEmpty {
+                content.append(piece)
+                if content.count > maxContentCharacters {
+                    throw Retryable(underlying: TranslationEngineError.engineFailed(
+                        "模型输出异常冗长（超过 \(maxContentCharacters) 字符），已中止并重试"
+                    ))
+                }
+            }
+            if let reason = choice.finish_reason, !reason.isEmpty {
+                finishReason = reason
+            }
+        }
+        return false
     }
 
     static func rejectedOptionalParameter(in data: Data, options: RequestOptions) -> OptionalParameter? {

@@ -118,7 +118,8 @@ public enum ReplyQuotePolicy {
                     if !hasStructuredQuote { quotedTail = true }
                 } else if !text.hasPrefix(">"), !quotedTail {
                     result.append(.init(range: range, ancestorTags: run.ancestorTags,
-                                        blockAncestor: run.blockAncestor, isReplyQuote: false))
+                                        blockAncestor: run.blockAncestor, isReplyQuote: false,
+                                        isHiddenPreheader: run.isHiddenPreheader))
                 }
                 if end == run.range.upperBound { break }
                 cursor = html.index(after: end)

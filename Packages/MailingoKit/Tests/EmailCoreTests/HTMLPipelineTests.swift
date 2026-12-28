@@ -167,6 +167,72 @@ final class HTMLPipelineTests: XCTestCase {
         XCTAssertEqual(HTMLEntities.decode("&#65;&#x42;"), "AB")
     }
 
+    // MARK: - 隐藏 Preheader 与不可见填充字符
+
+    func testHiddenPreheadersAreSkippedWhilePreservingFidelity() throws {
+        let padding = String(repeating: "&#8199;&#847; ", count: 60) + String(repeating: "&shy;", count: 60)
+        let html = """
+        <!DOCTYPE html>
+        <html><body>
+        <div id="preview_text" style="display:none;font-size:1px;color:#ffffff;line-height:1px;max-height:0px;max-width:0px;opacity:0;overflow:hidden;">Important preview summary\(padding)&nbsp;</div>
+        <span id="bsft-preheader" class="preheader" style=" display: none !important; visibility: hidden; opacity: 0; color: transparent; height: 0; max-height: 0; font-size: 0; ">Second hidden preheader&nbsp;\(padding)&zwnj;&nbsp;</span>
+        <p>Dear reader,</p>
+        <p>This is the real email body.</p>
+        </body></html>
+        """
+
+        let analysis = EmailAnalysis(
+            decoded: DecodedEmail(),
+            originalHTML: html,
+            usedPlainTextFallback: false,
+            segments: try SegmentExtractor.extract(from: html)
+        )
+        XCTAssertEqual(
+            analysis.segments.map(\.sourceText),
+            ["Dear reader,", "This is the real email body."],
+            "永久隐藏的 preheader 不应进入翻译片段，避免触发 LLM 编号错位与填充符复读"
+        )
+
+        let inspection = try EmailInspector.apply(
+            translations: [0: "亲爱的读者：", 1: "这是邮件正文。"],
+            to: analysis
+        )
+        XCTAssertTrue(inspection.fidelity.nonTextBytesIdentical, inspection.fidelity.detail)
+        XCTAssertTrue(inspection.fidelity.tagSequenceIdentical, inspection.fidelity.detail)
+        XCTAssertTrue(inspection.splicedHTML.contains("Important preview summary"))
+        XCTAssertTrue(inspection.splicedHTML.contains("亲爱的读者："))
+        XCTAssertTrue(inspection.splicedHTML.contains("这是邮件正文。"))
+    }
+
+    func testResponsiveDisplayNoneBlocksAreNotSkippedAsPreheaders() throws {
+        let html = """
+        <html><body>
+        <table class="image_block desktop_hide block-1" style="mso-hide: all; display: none; max-height: 0; overflow: hidden;">
+            <tr><td><p>Mobile layout headline</p></td></tr>
+        </table>
+        <div class="hs-hd" style="color: inherit; display:none"><p>Compact mobile caption</p></div>
+        <p>Desktop headline</p>
+        </body></html>
+        """
+
+        let texts = try SegmentExtractor.extract(from: html).map(\.sourceText)
+        XCTAssertEqual(texts, ["Mobile layout headline", "Compact mobile caption", "Desktop headline"])
+    }
+
+    func testInvisiblePaddingCharactersAreStrippedFromVisibleSegments() throws {
+        let padding = String(repeating: "&#8199;&#847; ", count: 30) + String(repeating: "&shy;", count: 20) + "&zwnj;\u{200B}\u{FEFF}"
+        let html = """
+        <html><body>
+        <p>Hello world\(padding)</p>
+        <p>\(padding)</p>
+        <p>Family 👨‍👩‍👧‍👦 &nbsp;day</p>
+        </body></html>
+        """
+
+        let texts = try SegmentExtractor.extract(from: html).map(\.sourceText)
+        XCTAssertEqual(texts, ["Hello world", "Family 👨‍👩‍👧‍👦 \u{00A0}day"])
+    }
+
     /// 未闭合的 `<` 不能把后面的正文整段吃掉。
     func testUnclosedAngleBracketDoesNotSwallowTheRest() throws {
         let html = "<p>a < b</p><p>second</p>"

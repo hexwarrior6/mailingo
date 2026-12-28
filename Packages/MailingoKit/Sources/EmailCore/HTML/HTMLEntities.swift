@@ -85,7 +85,9 @@ enum HTMLEntities {
 
     private static let named: [String: Unicode.Scalar] = [
         "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
-        "nbsp": "\u{00A0}", "ensp": "\u{2002}", "emsp": "\u{2003}", "thinsp": "\u{2009}",
+        "nbsp": "\u{00A0}", "shy": "\u{00AD}",
+        "ensp": "\u{2002}", "emsp": "\u{2003}", "thinsp": "\u{2009}",
+        "zwnj": "\u{200C}", "zwj": "\u{200D}",
         "copy": "\u{00A9}", "reg": "\u{00AE}", "trade": "\u{2122}",
         "hellip": "\u{2026}", "mdash": "\u{2014}", "ndash": "\u{2013}", "minus": "\u{2212}",
         "lsquo": "\u{2018}", "rsquo": "\u{2019}", "ldquo": "\u{201C}", "rdquo": "\u{201D}",

@@ -12,10 +12,11 @@ LOG      := $(LOGDIR)/probe.log
 SPMDIR   := $(CURDIR)/.build/spm
 
 
-.PHONY: help bootstrap gen build test check-render check-reply-quotes check-message-store run register status log stream diagnose clean reset-log install-app verify-appex refresh-plugins appicon appicon-project dmg
+.PHONY: help bootstrap gen build test check-render check-reply-quotes check-webview-reveal check-message-store run register status log stream diagnose clean reset-log install-app verify-appex refresh-plugins appicon appicon-project dmg
 
 help:
 	@echo "make check-responsive-layout 验证 newsletter 等宽列、票据双列与窄窗适配（真实 WebKit）"
+	@echo "make check-webview-reveal    验证慢/挂起远程追踪像素不会阻塞邮件显影（真实 WebKit）"
 	@echo "make check-message-store 验证多版本邮件与旧翻译横幅的定位和清理"
 	@echo "make check-reply-quotes  验证引用折叠、展开和重载状态（真实 WebKit）"
 	@echo "make bootstrap  下载 XcodeGen 到 .tools/（无需 sudo，固定版本；克隆后先跑这个）"
@@ -91,6 +92,26 @@ check-reply-quotes:
 	  -o "$(CURDIR)/.build/check-reply-quotes"
 	"$(CURDIR)/.build/check-reply-quotes" "$(CURDIR)/.build/reply-quotes-preview.png" \
 	  Packages/MailingoKit/Tests/EmailCoreTests/Fixtures/outlook-word-reply.html
+
+check-webview-reveal:
+	@mkdir -p "$(CURDIR)/.build/swiftcache" "$(CURDIR)/.build/webview-reveal-check"
+	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
+	  -emit-library -emit-module -module-name EmailCore \
+	  $$(find Packages/MailingoKit/Sources/EmailCore -name '*.swift') \
+	  -o "$(CURDIR)/.build/webview-reveal-check/libEmailCore.dylib"
+	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
+	  -emit-library -emit-module -module-name TranslationCore \
+	  -I "$(CURDIR)/.build/webview-reveal-check" -L "$(CURDIR)/.build/webview-reveal-check" -lEmailCore \
+	  $$(find Packages/MailingoKit/Sources/TranslationCore -name '*.swift') \
+	  -o "$(CURDIR)/.build/webview-reveal-check/libTranslationCore.dylib"
+	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
+	  -I "$(CURDIR)/.build/webview-reveal-check" -L "$(CURDIR)/.build/webview-reveal-check" \
+	  -lEmailCore -lTranslationCore \
+	  -Xlinker -rpath -Xlinker "$(CURDIR)/.build/webview-reveal-check" \
+	  App/EmailWebView.swift App/MailHeaderInjector.swift App/ReplyQuoteCollapser.swift \
+	  Scripts/check-webview-reveal.swift \
+	  -o "$(CURDIR)/.build/check-webview-reveal"
+	"$(CURDIR)/.build/check-webview-reveal"
 
 check-render:
 	@mkdir -p "$(SPMDIR)/tmp" "$(CURDIR)/.build/swiftcache"

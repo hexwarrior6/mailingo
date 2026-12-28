@@ -134,8 +134,37 @@ final class LLMTranslationEngineTests: XCTestCase {
         )
     }
 
-    private static func httpResponse(_ statusCode: Int) -> HTTPURLResponse {
-        HTTPURLResponse(url: URL(string: "https://stub.test")!, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
+    private static func httpResponse(_ statusCode: Int, contentType: String? = nil) -> HTTPURLResponse {
+        var headers: [String: String] = [:]
+        if let contentType { headers["Content-Type"] = contentType }
+        return HTTPURLResponse(
+            url: URL(string: "https://stub.test")!,
+            statusCode: statusCode,
+            httpVersion: nil,
+            headerFields: headers.isEmpty ? nil : headers
+        )!
+    }
+
+    private static func sseBody(deltas: [String], finishReason: String = "stop") -> Data {
+        var lines: [String] = [": keepalive"]
+        for delta in deltas {
+            let obj: [String: Any] = ["choices": [["delta": ["content": delta]]]]
+            let json = String(decoding: try! JSONSerialization.data(withJSONObject: obj), as: UTF8.self)
+            lines.append("data: \(json)")
+        }
+        let endObj: [String: Any] = ["choices": [["delta": [:], "finish_reason": finishReason]]]
+        let endJSON = String(decoding: try! JSONSerialization.data(withJSONObject: endObj), as: UTF8.self)
+        lines.append("data: \(endJSON)")
+        lines.append("data: [DONE]")
+        lines.append("")
+        return Data(lines.joined(separator: "\n").utf8)
+    }
+
+    private func enqueueSSE(deltas: [String], finishReason: String = "stop", statusCode: Int = 200) {
+        StubURLProtocol.enqueue(.success((
+            Self.httpResponse(statusCode, contentType: "text/event-stream; charset=utf-8"),
+            Self.sseBody(deltas: deltas, finishReason: finishReason)
+        )))
     }
 
     private static func completionBody(content: String) -> Data {
@@ -383,7 +412,9 @@ final class LLMTranslationEngineTests: XCTestCase {
             XCTAssertEqual(body["reasoning_effort"] as? String, "none", "默认关闭思考时应发送 reasoning_effort=none")
         }
         XCTAssertNotNil(StubURLProtocol.requestBodies[0]["response_format"])
+        XCTAssertEqual(StubURLProtocol.requestBodies[0]["stream"] as? Bool, true, "正文翻译应默认启用流式传输以尽早感知超时与卡死")
         XCTAssertNil(StubURLProtocol.requestBodies[1]["response_format"])
+        XCTAssertNil(StubURLProtocol.requestBodies[1]["stream"], "连接测试保持非流式简单请求")
     }
 
     func testThinkingEnabledSendsStandardParametersAndOmitsTemperature() async throws {
@@ -528,6 +559,102 @@ final class LLMTranslationEngineTests: XCTestCase {
         } catch {
             XCTAssertEqual(StubURLProtocol.count, 1)
             XCTAssertTrue(String(describing: error).contains("missing-model"))
+        }
+    }
+
+    // MARK: - 流式传输、超时重试与异常退化保护
+
+    func testTranslatesFromSSEStreamResponse() async throws {
+        enqueueSSE(deltas: [
+            #"{"trans"#,
+            #"lations":[{"id":1,"text":"世界"},"#,
+            #"{"id":0,"text":"你好"}]}"#
+        ])
+
+        let result = try await makeEngine(baseURL: "https://api.openai.com/v1", model: "gpt-5.4-nano").translate(
+            segments: [makeSegment(id: 0, text: "Hello"), makeSegment(id: 1, text: "World")],
+            sourceLanguage: nil,
+            targetLanguage: zh
+        )
+
+        XCTAssertEqual(result.map(\.id), [0, 1])
+        XCTAssertEqual(result.map(\.targetText), ["你好", "世界"])
+        XCTAssertEqual(StubURLProtocol.requestBodies.first?["stream"] as? Bool, true)
+    }
+
+    func testStripsRejectedStreamParameterAndCachesQuirk() async throws {
+        enqueueAPIError(
+            statusCode: 400,
+            message: "Unsupported parameter: 'stream' is not supported for this deployment",
+            param: "stream"
+        )
+        enqueueCompletion(Self.translationsJSON([(0, "你好")]))
+        enqueueCompletion(Self.translationsJSON([(0, "世界")]))
+
+        let engine = makeEngine(baseURL: "https://proxy.example/v1", model: "no-stream-model")
+        let first = try await engine.translate(
+            segments: [makeSegment(id: 0, text: "Hello")],
+            sourceLanguage: nil,
+            targetLanguage: zh
+        )
+        let second = try await engine.translate(
+            segments: [makeSegment(id: 0, text: "World")],
+            sourceLanguage: nil,
+            targetLanguage: zh
+        )
+
+        XCTAssertEqual(first.first?.targetText, "你好")
+        XCTAssertEqual(second.first?.targetText, "世界")
+        XCTAssertEqual(StubURLProtocol.requestBodies.count, 3)
+        XCTAssertEqual(StubURLProtocol.requestBodies[0]["stream"] as? Bool, true)
+        XCTAssertNil(StubURLProtocol.requestBodies[1]["stream"])
+        XCTAssertNil(StubURLProtocol.requestBodies[2]["stream"])
+    }
+
+    func testTimedOutRequestRetriesOnceAndSucceeds() async throws {
+        StubURLProtocol.enqueue(.failure(URLError(.timedOut)))
+        enqueueSSE(deltas: [Self.translationsJSON([(0, "你好")])])
+
+        let result = try await makeEngine().translate(
+            segments: [makeSegment(id: 0, text: "Hello")],
+            sourceLanguage: nil,
+            targetLanguage: zh
+        )
+
+        XCTAssertEqual(result.first?.targetText, "你好")
+        XCTAssertEqual(StubURLProtocol.count, 2)
+    }
+
+    func testRunawayStreamRepetitionAbortsAndRetries() async throws {
+        // 模拟小模型陷入不可见字符/空白无限复读（超过单块输出上限）
+        let runawayChunks = Array(repeating: String(repeating: "\u{2007}\u{034F} ", count: 2_000), count: 8)
+        enqueueSSE(deltas: runawayChunks)
+        enqueueSSE(deltas: [Self.translationsJSON([(0, "你好")])])
+
+        let result = try await makeEngine().translate(
+            segments: [makeSegment(id: 0, text: "Hello")],
+            sourceLanguage: nil,
+            targetLanguage: zh
+        )
+
+        XCTAssertEqual(result.first?.targetText, "你好")
+        XCTAssertEqual(StubURLProtocol.count, 2, "异常冗长的复读流应立即中止并重试一次")
+    }
+
+    func testCancelledTransportErrorDoesNotRetry() async {
+        StubURLProtocol.enqueue(.failure(URLError(.cancelled)))
+
+        do {
+            _ = try await makeEngine().translate(
+                segments: [makeSegment(id: 0, text: "Hello")],
+                sourceLanguage: nil,
+                targetLanguage: zh
+            )
+            XCTFail("取消应当立即抛出 CancellationError")
+        } catch is CancellationError {
+            XCTAssertEqual(StubURLProtocol.count, 1, "主动取消绝不应重试")
+        } catch {
+            XCTFail("期望 CancellationError，实际收到：\(error)")
         }
     }
 }

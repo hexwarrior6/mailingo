@@ -28,6 +28,22 @@ struct HTMLTokenizer {
         let blockAncestor: BlockContext?
         /// Explicit mail-client quote containers, not ordinary blockquotes.
         let isReplyQuote: Bool
+        /// Permanently hidden email preheader containers (`display:none` + preview-only signals).
+        let isHiddenPreheader: Bool
+
+        init(
+            range: Range<String.Index>,
+            ancestorTags: [String],
+            blockAncestor: BlockContext?,
+            isReplyQuote: Bool,
+            isHiddenPreheader: Bool = false
+        ) {
+            self.range = range
+            self.ancestorTags = ancestorTags
+            self.blockAncestor = blockAncestor
+            self.isReplyQuote = isReplyQuote
+            self.isHiddenPreheader = isHiddenPreheader
+        }
     }
 
     /// 一个块级容器的**身份**。
@@ -45,6 +61,39 @@ struct HTMLTokenizer {
         let name: String
         let id: Int
         let isReplyQuote: Bool
+        let isHiddenPreheader: Bool
+    }
+
+    private static let displayNonePattern = try! NSRegularExpression(
+        pattern: #"(?:^|;)\s*display\s*:\s*none\b"#
+    )
+    private static let displayNoneImportantPattern = try! NSRegularExpression(
+        pattern: #"(?:^|;)\s*display\s*:\s*none\s*!\s*important\b"#
+    )
+    private static let hiddenPreheaderStylePattern = try! NSRegularExpression(
+        pattern: #"(?:^|;)\s*(?:opacity\s*:\s*0(?:\.0+)?(?:\s|;|!|$)|visibility\s*:\s*hidden\b|color\s*:\s*transparent\b|font-size\s*:\s*(?:0|1)(?:px|pt|em|rem)?(?:\s|;|!|$))"#
+    )
+
+    /// 区分「永久隐藏的邮件预览摘要（preheader）」和「响应式隐藏块（如 desktop_hide）」。
+    /// 响应式块在窄窗下会经由 `@media` 恢复显示，不能跳过；
+    /// 真正的 preheader 同时具备 `display: none` 与不可恢复/预览专用信号。
+    static func isHiddenPreheaderElement(attributes: [String: String]) -> Bool {
+        guard let style = attributes["style"],
+              displayNonePattern.firstMatch(in: style, range: NSRange(style.startIndex..., in: style)) != nil else {
+            return false
+        }
+        let styleRange = NSRange(style.startIndex..., in: style)
+        if displayNoneImportantPattern.firstMatch(in: style, range: styleRange) != nil {
+            return true
+        }
+        if hiddenPreheaderStylePattern.firstMatch(in: style, range: styleRange) != nil {
+            return true
+        }
+        let idAndClass = (attributes["id"] ?? "") + " " + (attributes["class"] ?? "")
+        return idAndClass.contains("preheader")
+            || idAndClass.contains("preview_text")
+            || idAndClass.contains("preview-text")
+            || idAndClass.contains("previewtext")
     }
 
     /// 自闭合 / 空元素：不入栈。
@@ -117,7 +166,8 @@ struct HTMLTokenizer {
                     ancestorTags: stack.map(\.name),
                     blockAncestor: stack.last { blockLevelElements.contains($0.name) }
                         .map { BlockContext(tag: $0.name, elementID: $0.id) },
-                    isReplyQuote: quotedTail || stack.contains { $0.isReplyQuote }
+                    isReplyQuote: quotedTail || stack.contains { $0.isReplyQuote },
+                    isHiddenPreheader: stack.contains { $0.isHiddenPreheader }
                 ))
                 i = j
                 continue
@@ -151,7 +201,8 @@ struct HTMLTokenizer {
                     ancestorTags: stack.map(\.name),
                     blockAncestor: stack.last { blockLevelElements.contains($0.name) }
                         .map { BlockContext(tag: $0.name, elementID: $0.id) },
-                    isReplyQuote: quotedTail || stack.contains { $0.isReplyQuote }
+                    isReplyQuote: quotedTail || stack.contains { $0.isReplyQuote },
+                    isHiddenPreheader: stack.contains { $0.isHiddenPreheader }
                 ))
                 break
             }
@@ -188,7 +239,8 @@ struct HTMLTokenizer {
                     nextElementID += 1
                     stack.append(OpenElement(
                         name: name, id: nextElementID,
-                        isReplyQuote: ReplyQuotePolicy.isQuoteContainer(name: name, attributes: attributes)
+                        isReplyQuote: ReplyQuotePolicy.isQuoteContainer(name: name, attributes: attributes),
+                        isHiddenPreheader: Self.isHiddenPreheaderElement(attributes: attributes)
                     ))
 
                     if skippedContentElements.contains(name) {

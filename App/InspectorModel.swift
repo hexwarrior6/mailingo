@@ -238,12 +238,14 @@ final class InspectorModel: ObservableObject {
     /// **留空即 DeepSeek**：Base URL / 模型没填（或被清空）时回退官方模板，
     /// 用户必须填的只有一把 API Key。
     var llmConfiguration: LLMTranslationConfiguration {
-        LLMTranslationConfiguration(
+        let thinkingEnabled = UserDefaults.standard.bool(forKey: Self.llmThinkingEnabledKey)
+        return LLMTranslationConfiguration(
             baseURL: Self.setting(Self.llmBaseURLKey).flatMap(URL.init(string:))
                 ?? LLMTranslationConfiguration.deepSeekTemplate.baseURL,
             apiKey: KeychainStore.mailingo.get(Self.llmAPIKeyAccount) ?? "",
             model: Self.setting(Self.llmModelKey) ?? LLMTranslationConfiguration.deepSeekTemplate.model,
-            thinkingEnabled: UserDefaults.standard.bool(forKey: Self.llmThinkingEnabledKey)
+            timeout: thinkingEnabled ? 90 : 45,
+            thinkingEnabled: thinkingEnabled
         )
     }
 

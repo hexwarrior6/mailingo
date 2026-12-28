@@ -52,22 +52,50 @@ struct EmailWebView: NSViewRepresentable {
         )
     }
 
-    func makeNSView(context: Context) -> WKWebView {
+    private static let domReadyMessageName = "mailingoDomReady"
+
+    private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+        weak var target: Coordinator?
+
+        init(target: Coordinator) {
+            self.target = target
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            target?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
+    static func makeConfiguredWebView(coordinator: Coordinator) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         // 邮件里的脚本一律不执行。这一条就是脚本防护，不需要再手动剥 <script>。
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        configuration.setURLSchemeHandler(context.coordinator, forURLScheme: CIDReferenceRewriter.scheme)
+        configuration.setURLSchemeHandler(coordinator, forURLScheme: CIDReferenceRewriter.scheme)
         // 译文图的图源 scheme —— 与原图不同 URL，避免 WebKit 缓存返回旧图
-        configuration.setURLSchemeHandler(context.coordinator, forURLScheme: ImageTranslationOverlay.outputScheme)
+        configuration.setURLSchemeHandler(coordinator, forURLScheme: ImageTranslationOverlay.outputScheme)
+        // DOM 就绪回执：在 .defaultClient 世界运行（与 MailHeaderInjector / ReplyQuoteCollapser 同世界），
+        // 即使 allowsContentJavaScript = false 也能在 DOM 解析完成时立刻通知宿主显影，不被慢远程图片卡住。
+        configuration.userContentController.add(
+            WeakScriptMessageHandler(target: coordinator),
+            contentWorld: .defaultClient,
+            name: domReadyMessageName
+        )
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
+        webView.navigationDelegate = coordinator
+        webView.uiDelegate = coordinator
         webView.allowsBackForwardNavigationGestures = false
         webView.wantsLayer = true
 
-        context.coordinator.attach(webView)
+        coordinator.attach(webView)
         return webView
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        Self.makeConfiguredWebView(coordinator: context.coordinator)
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
@@ -82,21 +110,28 @@ struct EmailWebView: NSViewRepresentable {
 
     // MARK: - Coordinator
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler, WKScriptMessageHandler {
 
         private static let imgTrace = Logger(subsystem: "com.zhuyuhao.Mailingo", category: "img")
+        private static let loadTrace = Logger(subsystem: "com.zhuyuhao.Mailingo", category: "webview")
 
         /// 连接阶段就设成 nil，让 `scheme` 与 `LocalizedError` 的说法保持一致
         private static let blockRuleListIdentifier = "com.zhuyuhao.Mailingo.block-remote-content"
         /// 远程内容拦截规则。编译一次后复用。
         private static var blockRuleList: WKContentRuleList?
+        /// 兜底显影时限：正常 DOM 就绪只需 ~20ms；即使脚本消息意外未达，也绝不让页面白屏卡住。
+        private static let revealFallbackDelay: TimeInterval = 0.45
 
         private var inlineResources: [String: InlineResource]
         /// 图片翻译的呈现层：角标决定按钮文案，results 决定 cid 取哪份图源。
         private var presentation: ImageTranslationPresentation?
         private var headerPayload: MailHeaderInjector.Payload?
         private var lastHeaderPayload: MailHeaderInjector.Payload?
-        private var shouldFadeInOnFinish = false
+        private var shouldFadeInOnReveal = false
+        private var loadGeneration = 0
+        private var revealedGeneration = 0
+        private var loadStartedAt: Date?
+        private var revealFallbackWork: DispatchWorkItem?
         private weak var webView: WKWebView?
 
         private var currentHTML = ""
@@ -141,6 +176,7 @@ struct EmailWebView: NSViewRepresentable {
 
         deinit {
             // 恢复窗口期的滚轮监听随协调器一起摘除
+            revealFallbackWork?.cancel()
             stopUserScrollMonitor()
         }
 
@@ -307,8 +343,15 @@ struct EmailWebView: NSViewRepresentable {
             let renderedToLoad = prepareRenderedHTML(from: currentHTML)
             pendingScroll = point
             loadedRenderedHTML = renderedToLoad
+            loadGeneration += 1
+            let generation = loadGeneration
+            loadStartedAt = Date()
+            revealFallbackWork?.cancel()
+            revealFallbackWork = nil
+
             // App-owned scripts run even with email JavaScript disabled. Install
-            // at document end so folding does not wait for remote images to load.
+            // at document end so header/folding/reveal do not wait for slow or
+            // hanging remote images (e.g. read-duration tracking pixels).
             let controller = webView.configuration.userContentController
             controller.removeAllUserScripts()
             if let headerPayload {
@@ -326,11 +369,75 @@ struct EmailWebView: NSViewRepresentable {
                 forMainFrameOnly: true,
                 in: .defaultClient
             ))
-            shouldFadeInOnFinish = (point == nil)
-            if shouldFadeInOnFinish {
+            controller.addUserScript(WKUserScript(
+                source: """
+                (() => {
+                    try {
+                        window.webkit.messageHandlers.\(EmailWebView.domReadyMessageName).postMessage(\(generation));
+                    } catch (e) {}
+                })();
+                """,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            ))
+            shouldFadeInOnReveal = (point == nil)
+            if shouldFadeInOnReveal {
                 webView.alphaValue = 0
             }
+            if webView.alphaValue < 1 {
+                let fallback = DispatchWorkItem { [weak self] in
+                    self?.revealIfNeeded(generation: generation, reason: "fallback-timeout")
+                }
+                revealFallbackWork = fallback
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.revealFallbackDelay, execute: fallback)
+            }
+            Self.loadTrace.notice(
+                "loadRendered gen=\(generation) html=\(renderedToLoad.count)B remote=\(self.appliedRemotePolicy ?? false) fadeIn=\(self.shouldFadeInOnReveal)"
+            )
             webView.loadHTMLString(renderedToLoad, baseURL: nil)
+        }
+
+        // MARK: WKScriptMessageHandler —— DOM 就绪立即显影
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            guard message.name == EmailWebView.domReadyMessageName else { return }
+            let generation: Int
+            if let intValue = message.body as? Int {
+                generation = intValue
+            } else if let number = message.body as? NSNumber {
+                generation = number.intValue
+            } else {
+                return
+            }
+            guard generation == loadGeneration else { return }
+            applyScrollRestore()
+            revealIfNeeded(generation: generation, reason: "dom-ready")
+        }
+
+        private func revealIfNeeded(generation: Int, reason: String) {
+            guard generation == loadGeneration, revealedGeneration != generation, let webView else { return }
+            revealedGeneration = generation
+            revealFallbackWork?.cancel()
+            revealFallbackWork = nil
+
+            let fadeIn = shouldFadeInOnReveal
+            shouldFadeInOnReveal = false
+            let elapsedMs = loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+            Self.loadTrace.notice("reveal gen=\(generation) reason=\(reason, privacy: .public) elapsed=\(elapsedMs)ms")
+
+            if fadeIn {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.20
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    webView.animator().alphaValue = 1
+                }
+            } else if webView.alphaValue < 1 {
+                webView.alphaValue = 1
+            }
         }
 
         // MARK: 远程内容策略
@@ -459,12 +566,13 @@ struct EmailWebView: NSViewRepresentable {
 
         // MARK: WKNavigationDelegate
 
-        /// 增量重载完成后**恢复滚动位置** —— 新页面先落在顶部，这里把它拽回去。
-        /// didFinish 后 WebKit 可能还有一拍布局 —— 下一轮主循环再校准一次。
-        /// （滚动读写走 evaluateJavaScript —— 页面 JS 禁用时它依然可用，公开 API。）
+        /// 全部子资源（含远程图片）加载完毕后的收尾：重新校准邮件头留白、引用折叠与滚动位置。
+        /// 显影本身已在 DOM 就绪时完成，不再等慢/挂起的外部追踪像素。
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            let fadeIn = shouldFadeInOnFinish
-            shouldFadeInOnFinish = false
+            let generation = loadGeneration
+            let elapsedMs = loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+            Self.loadTrace.notice("didFinish gen=\(generation) elapsed=\(elapsedMs)ms")
+
             let runCollapse = { [weak self] in
                 guard let self else { return }
                 // 必须与 WKUserScript 处于同一个 `.defaultClient` 内容世界。
@@ -478,15 +586,7 @@ struct EmailWebView: NSViewRepresentable {
                     }
                     self?.applyScrollRestore()
                     self?.scheduleScrollRestoration()
-                    if fadeIn {
-                        NSAnimationContext.runAnimationGroup { context in
-                            context.duration = 0.20
-                            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                            webView.animator().alphaValue = 1
-                        }
-                    } else if webView.alphaValue < 1 {
-                        webView.alphaValue = 1
-                    }
+                    self?.revealIfNeeded(generation: generation, reason: "didFinish")
                 }
             }
             if let headerPayload {
@@ -500,6 +600,31 @@ struct EmailWebView: NSViewRepresentable {
             } else {
                 runCollapse()
             }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleNavigationFailure(error, stage: "didFail")
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            handleNavigationFailure(error, stage: "didFailProvisional")
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            Self.loadTrace.error("WebContent process terminated gen=\(self.loadGeneration) → reload")
+            loadedRenderedHTML = nil
+            revealIfNeeded(generation: loadGeneration, reason: "process-terminated")
+            reloadIfNeeded()
+        }
+
+        private func handleNavigationFailure(_ error: Error, stage: String) {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+                Self.loadTrace.debug("\(stage, privacy: .public) cancelled gen=\(self.loadGeneration)")
+                return
+            }
+            Self.loadTrace.error("\(stage, privacy: .public) failed gen=\(self.loadGeneration): \(error.localizedDescription, privacy: .public)")
+            revealIfNeeded(generation: loadGeneration, reason: stage)
         }
 
 

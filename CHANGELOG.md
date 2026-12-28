@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Blank Email View on Slow Tracking Pixels**: Revealed `EmailWebView` as soon as the DOM, injected header, and reply-quote disclosures are ready (with a short fallback timer and navigation failure/crash recovery) instead of waiting for `didFinish`, preventing emails with slow or hanging remote subresources (such as read-duration tracking pixels) from staying blank for tens of seconds.
+- **Hidden Preheader Padding & Segment Misalignment**: Skipped permanently hidden email preheader blocks and stripped invisible preheader padding characters (`&#8199;&#847;`, `&shy;`, `&zwnj;`, zero-width spaces) from extracted segments without altering original HTML bytes, eliminating LLM segment ID shifts and repetition degeneration while bumping the translation cache pipeline version so stale caches refresh automatically.
+- **LLM Translation Stalls & Observability**: Switched LLM body translation to SSE streaming (with automatic fallback for non-streaming endpoints or providers rejecting `stream`), tightened default non-thinking idle timeouts, added runaway-repetition protection, reused a shared `URLSession`, stopped retrying explicit cancellations, and added `os_log` diagnostics for both `EmailWebView` and `LLMTranslationEngine`.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
