@@ -3,15 +3,15 @@ import AppKit
 import Foundation
 
 let rawPath = "docs/assets/screenshot-raw.png"
-let fallbackPath = "docs/assets/screenshot-main.png"
-let screenshotPath = FileManager.default.fileExists(atPath: rawPath) ? rawPath : fallbackPath
-guard let screenshotImage = NSImage(contentsOfFile: screenshotPath) else {
-    print("❌ 无法读取截图：\(screenshotPath)")
+guard let screenshotImage = NSImage(contentsOfFile: rawPath) else {
+    print("❌ 无法读取截图：\(rawPath)")
     exit(1)
 }
 
 // 目标画布尺寸 (PommePlate / Modern MacBook Pro 16 规格)
-let totalW: CGFloat = 3910
+let baseWidth: CGFloat = 3910
+let sideMargin: CGFloat = 48
+let totalW = baseWidth + 2 * sideMargin
 let totalH: CGFloat = 2236
 
 let rep = NSBitmapImageRep(
@@ -39,7 +39,7 @@ shadowPath.fill()
 
 // 2. 现代全面屏规格 (Ultra-thin bezel 全面屏)
 let lidW: CGFloat = 3180
-let lidX: CGFloat = (totalW - lidW) / 2 // 365
+let lidX: CGFloat = (totalW - lidW) / 2
 
 // 适度加粗边框 (Top: 40px, Left: 40px, Right: 40px, Chin: 48px，比例更稳重大气)
 let bezelSize: CGFloat = 40
@@ -66,7 +66,7 @@ NSColor(red: 0.07, green: 0.07, blue: 0.08, alpha: 1.0).setFill()
 bezelPath.fill()
 
 // 3. 屏幕显示区域 (Active Display Area)
-let screenX: CGFloat = lidX + bezelSize // 405
+let screenX: CGFloat = lidX + bezelSize
 let screenY: CGFloat = lidY + chinSize  // 122
 let screenRect = CGRect(x: screenX, y: screenY, width: screenW, height: screenH)
 
@@ -162,13 +162,15 @@ cg.restoreGState()
 
 // 6. 下方机身底座 (Base / Chin)
 let baseY: CGFloat = lidY - 44
+cg.saveGState()
+cg.translateBy(x: sideMargin, y: 0)
 let basePath = NSBezierPath()
 basePath.move(to: CGPoint(x: 240, y: baseY))
-basePath.line(to: CGPoint(x: totalW - 240, y: baseY))
-basePath.curve(to: CGPoint(x: totalW, y: baseY + 50),
-               controlPoint1: CGPoint(x: totalW - 100, y: baseY + 5),
-               controlPoint2: CGPoint(x: totalW, y: baseY + 25))
-basePath.line(to: CGPoint(x: totalW, y: baseY + 88))
+basePath.line(to: CGPoint(x: baseWidth - 240, y: baseY))
+basePath.curve(to: CGPoint(x: baseWidth, y: baseY + 50),
+               controlPoint1: CGPoint(x: baseWidth - 100, y: baseY + 5),
+               controlPoint2: CGPoint(x: baseWidth, y: baseY + 25))
+basePath.line(to: CGPoint(x: baseWidth, y: baseY + 88))
 basePath.line(to: CGPoint(x: 0, y: baseY + 88))
 basePath.line(to: CGPoint(x: 0, y: baseY + 50))
 basePath.curve(to: CGPoint(x: 240, y: baseY),
@@ -187,7 +189,7 @@ baseGradient.draw(in: basePath, angle: 90)
 // 顶部高光细线
 let highlightPath = NSBezierPath()
 highlightPath.move(to: CGPoint(x: 0, y: baseY + 88))
-highlightPath.line(to: CGPoint(x: totalW, y: baseY + 88))
+highlightPath.line(to: CGPoint(x: baseWidth, y: baseY + 88))
 NSColor(white: 1.0, alpha: 0.35).setStroke()
 highlightPath.lineWidth = 1.5
 highlightPath.stroke()
@@ -195,42 +197,18 @@ highlightPath.stroke()
 // 开盖凹槽 (Opening Notch / Thumb groove)
 let thumbNotchW: CGFloat = 380
 let thumbNotchH: CGFloat = 24
-let thumbNotchRect = CGRect(x: (totalW - thumbNotchW) / 2, y: baseY + 88 - thumbNotchH, width: thumbNotchW, height: thumbNotchH)
+let thumbNotchRect = CGRect(x: (baseWidth - thumbNotchW) / 2, y: baseY + 88 - thumbNotchH, width: thumbNotchW, height: thumbNotchH)
 let thumbNotchPath = NSBezierPath(roundedRect: thumbNotchRect, xRadius: 10, yRadius: 10)
 NSColor(red: 0.38, green: 0.39, blue: 0.41, alpha: 1.0).setFill()
 thumbNotchPath.fill()
 
-NSGraphicsContext.restoreGraphicsState()
-
-// 裁剪周围多余透明区域 (保留自然呼吸留白)
-let cropRect = CGRect(x: 160, y: 10, width: totalW - 320, height: totalH - 10)
-let croppedRep = NSBitmapImageRep(
-    bitmapDataPlanes: nil,
-    pixelsWide: Int(cropRect.width),
-    pixelsHigh: Int(cropRect.height),
-    bitsPerSample: 8,
-    samplesPerPixel: 4,
-    hasAlpha: true,
-    isPlanar: false,
-    colorSpaceName: .deviceRGB,
-    bytesPerRow: 0,
-    bitsPerPixel: 0
-)!
-
-NSGraphicsContext.saveGraphicsState()
-let cropCtx = NSGraphicsContext(bitmapImageRep: croppedRep)!
-NSGraphicsContext.current = cropCtx
-let croppedImage = NSImage(data: rep.representation(using: .png, properties: [:])!)!
-croppedImage.draw(in: CGRect(origin: .zero, size: cropRect.size),
-                  from: cropRect,
-                  operation: .copy,
-                  fraction: 1.0)
+cg.restoreGState()
 NSGraphicsContext.restoreGraphicsState()
 
 let outputURL = URL(fileURLWithPath: "docs/assets/screenshot-main.png")
-let finalData = croppedRep.representation(using: .png, properties: [:])!
-try! finalData.write(to: outputURL)
+let finalData = rep.representation(using: .png, properties: [:])!
+try! finalData.write(to: outputURL, options: .atomic)
 
 print("✅ 成功生成现代全面屏 MacBook 带壳渲染图：\(outputURL.path)")
-print("   尺寸：\(croppedRep.pixelsWide) × \(croppedRep.pixelsHigh)")
+print("   尺寸：\(rep.pixelsWide) × \(rep.pixelsHigh)")
 print("   顶部窄边框：\(bezelSize)px, 刘海尺寸：\(notchW)×\(notchH)px")
