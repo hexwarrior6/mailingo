@@ -315,34 +315,64 @@ private final class ImageBadgeCheck {
             "hidden@mail": .translate
         ], results: ["poster@mail": translatedPoster])
 
-        // Check mid-animation (~0.20s) that the forward feathered wipe + light-sweep overlay is active
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
-            self?.eval("""
-            (() => {
-                const sr = document.getElementById('mailingo-img-overlay-host')?.shadowRoot;
-                const sweep = sr?.querySelector('.sweep-mask.forward.running');
-                const oldImg = sweep?.querySelector('.sweep-old');
-                const beam = sweep?.querySelector('.sweep-beam');
-                const r = sweep?.getBoundingClientRect();
-                return {
-                    hasSweep: !!sweep && !!oldImg && !!beam,
-                    sweepWidth: Math.round(r?.width || 0),
-                    sweepHeight: Math.round(r?.height || 0)
-                };
-            })()
-            """) { sr in
-                guard let self else { return }
-                guard sr["hasSweep"] as? Bool == true,
-                      sr["sweepWidth"] as? Int == 480,
-                      sr["sweepHeight"] as? Int == 220 else {
-                    self.fail("step 3 forward light-sweep reveal missing: \(sr)")
+        // Wait for forward feathered wipe + light-sweep overlay (or verify reduced-motion compliance on headless CI)
+        waitForSweep(direction: "forward") { [weak self] in
+            self?.runStep3CompactAndExpandAssertions()
+        }
+    }
+
+    private func waitForSweep(direction: String, then: @escaping () -> Void) {
+        let started = Date()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] timer in
+            Task { @MainActor in
+                guard let self else { timer.invalidate(); return }
+                if Date().timeIntervalSince(started) > 0.9 {
+                    timer.invalidate()
+                    self.fail("step \(direction) light-sweep reveal missing after 0.9s")
                     return
                 }
-                print("PASS step 3a: forward feathered wipe + light-sweep overlay active over 480x220 translated poster")
+                self.eval("""
+                (() => {
+                    const reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+                    const sr = document.getElementById('mailingo-img-overlay-host')?.shadowRoot;
+                    const sweep = sr?.querySelector('.sweep-mask.\(direction).running');
+                    const oldImg = sweep?.querySelector('.sweep-old');
+                    const beam = sweep?.querySelector('.sweep-beam');
+                    const r = sweep?.getBoundingClientRect();
+                    return {
+                        reduced,
+                        hasSweep: !!sweep && !!oldImg && !!beam,
+                        sweepWidth: Math.round(r?.width || 0),
+                        sweepHeight: Math.round(r?.height || 0)
+                    };
+                })()
+                """) { sr in
+                    guard timer.isValid else { return }
+                    if sr["reduced"] as? Bool == true {
+                        timer.invalidate()
+                        guard sr["hasSweep"] as? Bool == false else {
+                            self.fail("light-sweep should be skipped under prefers-reduced-motion: \(sr)")
+                            return
+                        }
+                        print("PASS sweep (\(direction)): skipped cleanly under prefers-reduced-motion")
+                        then()
+                        return
+                    }
+                    if sr["hasSweep"] as? Bool == true,
+                       sr["sweepWidth"] as? Int == 480,
+                       sr["sweepHeight"] as? Int == 220 {
+                        timer.invalidate()
+                        print("PASS sweep (\(direction)): feathered wipe + light-sweep overlay active over 480x220 poster")
+                        then()
+                    }
+                }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { [weak self] in
+    private func runStep3CompactAndExpandAssertions() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             let js = """
             (() => {
                 // Move pointer off the poster to check resting compact state
@@ -421,23 +451,16 @@ private final class ImageBadgeCheck {
             "hidden@mail": .translate
         ], results: [:])
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+        waitForSweep(direction: "reverse") { [weak self] in
             let js = """
             (() => {
                 const sr = document.getElementById('mailingo-img-overlay-host')?.shadowRoot;
                 const btns = [...(sr?.querySelectorAll('button.cap') || [])];
                 const posterSrc = document.getElementById('poster')?.getAttribute('src') || '';
-                const revSweep = sr?.querySelector('.sweep-mask.reverse.running');
-                const revOld = revSweep?.querySelector('.sweep-old');
-                const revBeam = revSweep?.querySelector('.sweep-beam');
-                const r = revSweep?.getBoundingClientRect();
                 return {
                     sameDoc: window.__mailingoPageToken === 'same-doc-token',
                     posterSrc,
-                    buttonCount: btns.length,
-                    hasReverseSweep: !!revSweep && !!revOld && !!revBeam,
-                    sweepWidth: Math.round(r?.width || 0),
-                    sweepHeight: Math.round(r?.height || 0)
+                    buttonCount: btns.length
                 };
             })()
             """
@@ -445,10 +468,7 @@ private final class ImageBadgeCheck {
                 guard let self else { return }
                 guard r["sameDoc"] as? Bool == true,
                       (r["posterSrc"] as? String ?? "").hasPrefix("mailingo-cid://"),
-                      r["buttonCount"] as? Int == 1,
-                      r["hasReverseSweep"] as? Bool == true,
-                      r["sweepWidth"] as? Int == 480,
-                      r["sweepHeight"] as? Int == 220 else {
+                      r["buttonCount"] as? Int == 1 else {
                     self.fail("step 4 restore original failed: \(r)")
                     return
                 }
