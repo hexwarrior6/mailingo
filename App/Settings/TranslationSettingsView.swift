@@ -1,87 +1,11 @@
 import AppKit
-import Cache
 import EmailCore
 import SwiftUI
 import Translation
 import TranslationCore
 
-/// 设置窗口（菜单栏「Mailingo → 设置…」，⌘,）。
-///
-/// macOS 惯例：工具栏标签页分组 —— 通用 / 翻译 / 缓存，
-/// 每页只放一组设置。曾经全部堆在一页里，窗口高得离谱，翻找困难。
-struct SettingsView: View {
-
-    /// 各页要和主窗口共用状态，所以拿的是同一个模型。
-    @ObservedObject var model: InspectorModel
-
-    var body: some View {
-        TabView {
-            MailLinkageSettingsView(model: model)
-                .tabItem { Label("通用", systemImage: "gearshape") }
-
-            TranslationSettingsView(model: model)
-                .tabItem { Label("翻译", systemImage: "globe") }
-
-            CacheSettingsView(model: model)
-                .tabItem { Label("缓存", systemImage: "internaldrive") }
-        }
-        .frame(width: 480)
-    }
-}
-
-// MARK: - 通用（跟 Mail 联动）
-
-/// Mail 那边收摊了，我们也跟着收。
-private struct MailLinkageSettingsView: View {
-
-    @ObservedObject var model: InspectorModel
-
-    var body: some View {
-        Form {
-            Section {
-                Toggle("跟随 Mail 一起显示 / 隐藏", isOn: $followsMailActivation)
-                Text("Mail 被隐藏（右键 Dock 图标 → 隐藏，或 ⌘H）→ 我们也隐藏；"
-                     + "Mail 重新显示 → 我们也显示并提到最前。\n"
-                     + "提窗时**不抢键盘焦点**，Mail 仍是活动 App，照常能打字滚动。\n"
-                     + "只跟随「隐藏」，不跟随「切到别的 App」—— 后者会把窗口在你查资料时收走。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Toggle("Mail 关掉阅读窗口时，同时关闭 Mailingo", isOn: $model.closesWithMail)
-                    .disabled(!model.followsMailSelection)
-
-                Text(model.followsMailSelection
-                     ? "窗口关掉后 App 会一并退出，下次从 Mail 的横幅重新唤起。"
-                     : "需要先在主窗口打开「跟随 Mail」—— 检测信号来自它的轮询。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                // 只在上面那个开关打开时才出现 —— 关了它，这一项没有意义
-                if model.closesWithMail {
-                    Toggle("立即关闭，不等确认", isOn: $model.closesWithMailImmediately)
-                        .disabled(!model.followsMailSelection)
-
-                    Text(model.closesWithMailImmediately
-                         ? "识别到 Mail 的阅读窗口没了就立刻关。万一 Mail 一时报不出窗口，Mailingo 会当场消失。"
-                         : "默认会连续确认约 1.5 秒，避免 Mail 一瞬间报不出窗口就把 Mailingo 收掉。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("跟 Mail 联动")
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    @AppStorage(MailActivationFollower.enabledKey)
-    private var followsMailActivation = false
-}
-
-// MARK: - 翻译（引擎 / 大模型 / 图片翻译）
-
-private struct TranslationSettingsView: View {
+/// 翻译设置：文本翻译引擎（Apple 系统翻译语言包 / OpenAI 兼容大模型）与图片翻译服务。
+struct TranslationSettingsView: View {
 
     @ObservedObject var model: InspectorModel
 
@@ -114,15 +38,12 @@ private struct TranslationSettingsView: View {
         }
         .formStyle(.grouped)
         .task {
-            // 已存密钥回显到输入框（SecureField 不回显会让用户以为没存过）+
-            // 语言包清单加载（Apple 子页要用）
-            llmAPIKeyDraft = KeychainStore.mailingo.get(InspectorModel.llmAPIKeyAccount) ?? ""
-            imgtransSecretKeyDraft = KeychainStore.mailingo.get(InspectorModel.imgtransSecretKeyAccount) ?? ""
-            baiduAPIKeyDraft = KeychainStore.mailingo.get(InspectorModel.baiduSecretKeyAccount) ?? ""
+            llmAPIKeyDraft = KeychainStore.mailingo.get(AppPreferences.llmAPIKeyAccount) ?? ""
+            imgtransSecretKeyDraft = KeychainStore.mailingo.get(AppPreferences.imgtransSecretKeyAccount) ?? ""
+            baiduAPIKeyDraft = KeychainStore.mailingo.get(AppPreferences.baiduSecretKeyAccount) ?? ""
             await refreshPacks()
         }
         .onChange(of: model.translationStatus) { oldValue, newValue in
-            // 语言包行数据是快照：翻译落回空闲（可能刚装好一个语言包）时重新对表
             let wasBusy: Bool = {
                 if case .running = oldValue { return true }
                 return false
@@ -133,7 +54,6 @@ private struct TranslationSettingsView: View {
         }
     }
 
-    /// 文本翻译区块的页脚，随子页变化。
     private var translationFooter: String {
         switch model.translationEngineChoice {
         case .apple:
@@ -145,10 +65,8 @@ private struct TranslationSettingsView: View {
 
     // MARK: - Apple 翻译子页（语言包管理）
 
-    /// 弹出式语言管理窗口的开关。
     @State private var isShowingLanguageManager = false
 
-    /// 一行 = 一个系统支持的语言 + 它的安装状态。
     private struct LanguageRow: Identifiable {
         let language: Locale.Language
         let status: LanguageAvailability.Status
@@ -186,8 +104,6 @@ private struct TranslationSettingsView: View {
         }
     }
 
-    /// 弹出窗口里的语言列表：原生样式（名称居左、状态/按钮居右、
-    /// 系统行距），限宽限高滚动。
     private var languageManagerPopover: some View {
         VStack(spacing: 0) {
             HStack {
@@ -199,7 +115,7 @@ private struct TranslationSettingsView: View {
                 .disabled(downloadingID != nil)
                 .controlSize(.small)
                 Button("在系统设置中打开…") { openSystemLanguageSettings() }
-                .controlSize(.small)
+                    .controlSize(.small)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -282,8 +198,6 @@ private struct TranslationSettingsView: View {
         languageRows = rows
     }
 
-    /// 点「下载」时**先重新查一遍本地状态**（行数据是面板快照，期间可能已
-    /// 通过别的途径装好），已装的不弹系统框。
     private func download(_ row: LanguageRow) async {
         downloadingID = row.id
         defer { downloadingID = nil }
@@ -301,7 +215,6 @@ private struct TranslationSettingsView: View {
             return
         }
 
-        // 伙伴语言：挑一个已安装的语言组对，系统就只下载缺的那边
         let partner = languageRows
             .first { $0.status == .installed && $0.language != row.language }?
             .language ?? model.targetLanguage
@@ -319,33 +232,17 @@ private struct TranslationSettingsView: View {
         await refreshPacks()
     }
 
-    /// 删除语言包没有公开 API —— 只能跳系统设置。
-    ///
-    /// 两个坑：
-    /// 1. Ventura 起「语言与地区」是一个 Settings 扩展，面板 ID 是
-    ///    `com.apple.Localization-Settings.extension`（扩展 Info.plist 里的
-    ///    `legacyBundleIdentifier` 是 `com.apple.Localization`）。
-    ///    之前写的 `com.apple.Language-Region.settings` 并不存在 ——
-    ///    `NSWorkspace.open` 对这种 URL 照样返回 true（LaunchServices 只是把
-    ///    系统设置 App 拉起来），结果是打开一个没选中任何面板的空窗口，
-    ///    所以「兜底」也永远轮不到。
-    /// 2. 光打开面板还停在「语言与地区」，用户得自己找「翻译语言…」按钮。
-    ///    挂上 `?translation` 锚点会直接把「可供下载的语言」那张表弹出来 ——
-    ///    也就是系统里真正管理语言包的地方。
     private func openSystemLanguageSettings() {
         let deepLink = "x-apple.systempreferences:com.apple.Localization-Settings.extension?translation"
         if let url = URL(string: deepLink), NSWorkspace.shared.open(url) { return }
-        // 连系统设置都拉不起来时的兜底：只打开 App 本身。
         _ = NSWorkspace.shared.open(URL(string: "x-apple.systempreferences://")!)
     }
 
     // MARK: - 大模型翻译子页
 
-    /// Base URL / 模型存 UserDefaults（非密钥）；Key 存钥匙串。
-    /// 字段留空时回退 DeepSeek 官方模板 —— 用户必填的只有一把 Key。
-    @AppStorage(InspectorModel.llmBaseURLKey) private var llmBaseURL = ""
-    @AppStorage(InspectorModel.llmModelKey) private var llmModel = ""
-    @AppStorage(InspectorModel.llmThinkingEnabledKey) private var llmThinkingEnabled = false
+    @AppStorage(AppPreferences.llmBaseURLKey) private var llmBaseURL = ""
+    @AppStorage(AppPreferences.llmModelKey) private var llmModel = ""
+    @AppStorage(AppPreferences.llmThinkingEnabledKey) private var llmThinkingEnabled = false
     @State private var llmAPIKeyDraft = ""
     @State private var llmMessage: String?
     @State private var isTestingConnection = false
@@ -360,7 +257,7 @@ private struct TranslationSettingsView: View {
                 .onChange(of: llmAPIKeyDraft) { _, newValue in
                     KeychainStore.mailingo.set(
                         newValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                        for: InspectorModel.llmAPIKeyAccount
+                        for: AppPreferences.llmAPIKeyAccount
                     )
                 }
 
@@ -404,16 +301,14 @@ private struct TranslationSettingsView: View {
         }
     }
 
-    // MARK: 图片翻译（腾讯云 / 百度翻译）
+    // MARK: - 图片翻译（腾讯云 / 百度翻译）
 
-    /// SecretId / APPID 存 UserDefaults、密钥类存钥匙串。
-    /// 都没配时主界面里图片角标点了会提示去设置 —— 所以这里的字段允许先空着。
-    @AppStorage(InspectorModel.imgtransSecretIDKey) private var imgtransSecretID = ""
+    @AppStorage(AppPreferences.imgtransSecretIDKey) private var imgtransSecretID = ""
     @State private var imgtransSecretKeyDraft = ""
-    @AppStorage(InspectorModel.imgtransVendorKey) private var imgtransVendor = "tencent"
-    @AppStorage(InspectorModel.baiduAppIDKey) private var baiduAppID = ""
+    @AppStorage(AppPreferences.imgtransVendorKey) private var imgtransVendor = "tencent"
+    @AppStorage(AppPreferences.baiduAppIDKey) private var baiduAppID = ""
     @State private var baiduAPIKeyDraft = ""
-    @AppStorage(InspectorModel.autoTranslateImagesKey) private var autoTranslateImages = false
+    @AppStorage(AppPreferences.autoTranslateImagesKey) private var autoTranslateImages = false
 
     private var imageTranslationSection: some View {
         Section {
@@ -427,10 +322,9 @@ private struct TranslationSettingsView: View {
                     .autocorrectionDisabled()
                 SecureField("SecretKey", text: $imgtransSecretKeyDraft, prompt: Text("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
                     .onChange(of: imgtransSecretKeyDraft) { _, newValue in
-                        // 裁掉粘贴带进来的空白 —— 多一个换行签名就必挂
                         KeychainStore.mailingo.set(
                             newValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                            for: InspectorModel.imgtransSecretKeyAccount
+                            for: AppPreferences.imgtransSecretKeyAccount
                         )
                     }
             } else {
@@ -440,12 +334,12 @@ private struct TranslationSettingsView: View {
                     .onChange(of: baiduAPIKeyDraft) { _, newValue in
                         KeychainStore.mailingo.set(
                             newValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                            for: InspectorModel.baiduSecretKeyAccount
+                            for: AppPreferences.baiduSecretKeyAccount
                         )
                     }
             }
 
-            Toggle("图片自动翻译（默认手动点图片左上角的「文A」）", isOn: $autoTranslateImages)
+            Toggle("图片自动翻译（默认悬停图片右下角点「译此图」）", isOn: $autoTranslateImages)
         } header: {
             Text("图片翻译")
         } footer: {
@@ -461,123 +355,5 @@ private struct TranslationSettingsView: View {
             return "百度翻译图片翻译 V2.0：每月 1000 次免费，超出按次计费。支持 20 种语种（无繁体中文 / 阿拉伯语等，遇到不支持的语种可在上方切换腾讯云）。APP ID 在「开发者信息」页，API Key 在「API Keys」页创建；两者必须来自同一账号且配对使用。" + common
         }
         return "腾讯云端到端图片翻译（lite 档）：支持 18 种语言，每月有免费额度，超出按次计费。SecretId / SecretKey 在腾讯云控制台「访问管理 → API 密钥」里创建。" + common
-    }
-}
-
-// MARK: - 缓存
-
-private struct CacheSettingsView: View {
-
-    @ObservedObject var model: InspectorModel
-
-    @AppStorage(InspectorModel.cacheMaxAgeDaysKey)
-    private var maxAgeDays = CachePolicy.default.maxAgeDays
-
-    @AppStorage(InspectorModel.cacheMaxSizeMBKey)
-    private var maxSizeMB = CachePolicy.default.maxSizeMB
-
-    @State private var statistics = CacheStatistics()
-    @State private var message: String?
-
-    var body: some View {
-        Form {
-            Section {
-                ageRow
-                sizeRow
-            } header: {
-                Text("清理规则")
-            } footer: {
-                Text("同一封邮件只翻译一次。缓存按「最近使用时间」淘汰 —— 常用的不会因为放得久就被删。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                LabeledContent("当前占用") {
-                    Text(usageDescription)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-
-                HStack(spacing: 10) {
-                    Button("立即清理") {
-                        Task { await purgeNow() }
-                    }
-                    Button("清空全部缓存", role: .destructive) {
-                        Task { await removeAll() }
-                    }
-                    Spacer()
-                }
-
-                if let message {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("占用与清理")
-            }
-        }
-        .formStyle(.grouped)
-        .task { await refresh() }
-        .onChange(of: maxAgeDays) { _, newValue in
-            if newValue < 0 { maxAgeDays = 0 }
-        }
-        .onChange(of: maxSizeMB) { _, newValue in
-            if newValue < 0 { maxSizeMB = 0 }
-        }
-    }
-
-    private var ageRow: some View {
-        LabeledContent("保留天数") {
-            HStack(spacing: 6) {
-                TextField("", value: $maxAgeDays, format: .number)
-                    .frame(width: 64)
-                    .multilineTextAlignment(.trailing)
-                    .monospacedDigit()
-                Stepper("", value: $maxAgeDays, in: 0...3650)
-                    .labelsHidden()
-                Text(maxAgeDays == 0 ? "天（不按时间清理）" : "天未使用即清理")
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var sizeRow: some View {
-        LabeledContent("大小上限") {
-            HStack(spacing: 6) {
-                TextField("", value: $maxSizeMB, format: .number)
-                    .frame(width: 64)
-                    .multilineTextAlignment(.trailing)
-                    .monospacedDigit()
-                Stepper("", value: $maxSizeMB, in: 0...10_000, step: 50)
-                    .labelsHidden()
-                Text(maxSizeMB == 0 ? "MB（不限制大小）" : "MB，超出则淘汰最久未用的")
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var usageDescription: String {
-        String(format: "%.1f MB · %d 条", statistics.totalMegabytes, statistics.entryCount)
-    }
-
-    private func refresh() async {
-        statistics = await TranslationCache.shared.statistics()
-    }
-
-    private func purgeNow() async {
-        let policy = CachePolicy(maxAgeDays: maxAgeDays, maxSizeMB: maxSizeMB)
-        let result = await TranslationCache.shared.purge(policy: policy)
-        await refresh()
-        message = result.removedTotal == 0
-            ? "没有需要清理的缓存。"
-            : String(format: "已清理 %d 条，释放 %.1f MB。", result.removedTotal, Double(result.freedBytes) / 1_048_576)
-    }
-
-    private func removeAll() async {
-        let removed = await TranslationCache.shared.removeAll()
-        await refresh()
-        message = "已清空 \(removed) 条缓存。"
     }
 }

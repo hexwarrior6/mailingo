@@ -142,10 +142,15 @@ enum ReplyQuoteCollapser {
 
         function wireAnimation(details, summary, wrap, inner) {
             let rafId = null;
+            let fallbackTimer = null;
             const cancel = () => {
                 if (rafId !== null) {
                     cancelAnimationFrame(rafId);
                     rafId = null;
+                }
+                if (fallbackTimer !== null) {
+                    clearTimeout(fallbackTimer);
+                    fallbackTimer = null;
                 }
             };
             const clearInlineStyles = () => {
@@ -162,6 +167,11 @@ enum ReplyQuoteCollapser {
                     return;
                 }
                 const start = performance.now();
+                const finish = () => {
+                    cancel();
+                    onStep(1);
+                    onDone();
+                };
                 const tick = (now) => {
                     const progress = Math.min(1, (now - start) / duration);
                     const eased = easeOutCubic(progress);
@@ -169,11 +179,13 @@ enum ReplyQuoteCollapser {
                     if (progress < 1) {
                         rafId = requestAnimationFrame(tick);
                     } else {
-                        rafId = null;
+                        cancel();
                         onDone();
                     }
                 };
                 rafId = requestAnimationFrame(tick);
+                // 窗口切入后台或无头环境下 WebKit 会暂停 rAF，兜底收尾避免状态卡死在 closing
+                fallbackTimer = setTimeout(finish, duration + 80);
             };
 
             summary.addEventListener('click', (event) => {

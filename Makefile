@@ -10,11 +10,14 @@ LEGACY   := $(HOME)/Library/Logs/Mailingo
 LOG      := $(LOGDIR)/probe.log
 # 单元测试的临时目录（.build/ 已被 .gitignore 覆盖）
 SPMDIR   := $(CURDIR)/.build/spm
+WEBKIT_BUILD := $(CURDIR)/.build/webkit-checks
+WEBVIEW_SRCS := $(wildcard App/EmailWebView*.swift) App/MailHeaderInjector.swift App/ReplyQuoteCollapser.swift App/ImageTranslationBadgeInjector.swift
 
 
-.PHONY: help bootstrap gen build test check-render check-reply-quotes check-webview-reveal check-image-badge check-message-store run register status log stream diagnose clean reset-log install-app verify-appex refresh-plugins appicon appicon-project dmg
+.PHONY: help bootstrap gen build build-unsigned test check-render check-reply-quotes check-webview-reveal check-image-badge check-responsive-layout check-webkit webkit-check-libs check-message-store run register status log stream diagnose clean reset-log install-app verify-appex refresh-plugins appicon appicon-project dmg
 
 help:
+	@echo "make check-webkit            一次跑完全部真实 WebKit 回归检查（排版/引用/显影/图片胶囊）"
 	@echo "make check-responsive-layout 验证 newsletter 等宽列、票据双列与窄窗适配（真实 WebKit）"
 	@echo "make check-webview-reveal    验证慢/挂起远程追踪像素不会阻塞邮件显影（真实 WebKit）"
 	@echo "make check-image-badge       验证 Shadow DOM 图片翻译悬停胶囊、过滤与原位换图（真实 WebKit）"
@@ -23,6 +26,7 @@ help:
 	@echo "make bootstrap  下载 XcodeGen 到 .tools/（无需 sudo，固定版本；克隆后先跑这个）"
 	@echo "make gen        生成 Mailingo.xcodeproj（XcodeGen）"
 	@echo "make build      编译（含 appex 嵌入）"
+	@echo "make build-unsigned 无签名编译 App 与 Mail 扩展（用于 CI 校验）"
 	@echo "make dmg        打包为 DMG 镜像和 ZIP（可加 CONFIG=Release）"
 	@echo "make test       运行 MailingoKit 单元测试"
 	@echo "make appicon    从 ART=<画稿.png> 生成 App 图标（可加 SHRINK=88）"
@@ -65,6 +69,11 @@ build: gen
 	xcodebuild -project Mailingo.xcodeproj -scheme Mailingo -configuration $(CONFIG) \
 	  -derivedDataPath "$(DERIVED)" build
 
+build-unsigned: gen
+	xcodebuild -project Mailingo.xcodeproj -scheme Mailingo -configuration $(CONFIG) \
+	  -derivedDataPath "$(DERIVED)" \
+	  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build
+
 dmg: build
 	@bash Scripts/package-dmg.sh "$(APP)" "$(CURDIR)/.build/dist"
 
@@ -80,57 +89,41 @@ dmg: build
 #
 # 渲染是唯一**没法用单元测试覆盖**的一环：它要跑真的 WKWebView、
 # 真的走一遍 WKURLSchemeHandler。没有这个目标时，改了渲染代码只能靠人眼看。
-check-reply-quotes:
-	@mkdir -p "$(CURDIR)/.build/swiftcache" "$(CURDIR)/.build/reply-quote-check"
+# 真实 WebKit 回归检查共享动态库（EmailCore + TranslationCore），避免各目标重复编译。
+webkit-check-libs:
+	@mkdir -p "$(CURDIR)/.build/swiftcache" "$(WEBKIT_BUILD)"
 	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
 	  -emit-library -emit-module -module-name EmailCore \
 	  $$(find Packages/MailingoKit/Sources/EmailCore -name '*.swift') \
-	  -o "$(CURDIR)/.build/reply-quote-check/libEmailCore.dylib"
+	  -o "$(WEBKIT_BUILD)/libEmailCore.dylib"
 	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  -I "$(CURDIR)/.build/reply-quote-check" -L "$(CURDIR)/.build/reply-quote-check" -lEmailCore \
-	  -Xlinker -rpath -Xlinker "$(CURDIR)/.build/reply-quote-check" \
+	  -emit-library -emit-module -module-name TranslationCore \
+	  -I "$(WEBKIT_BUILD)" -L "$(WEBKIT_BUILD)" -lEmailCore \
+	  $$(find Packages/MailingoKit/Sources/TranslationCore -name '*.swift') \
+	  -o "$(WEBKIT_BUILD)/libTranslationCore.dylib"
+
+check-reply-quotes: webkit-check-libs
+	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
+	  -I "$(WEBKIT_BUILD)" -L "$(WEBKIT_BUILD)" -lEmailCore \
+	  -Xlinker -rpath -Xlinker "$(WEBKIT_BUILD)" \
 	  App/ReplyQuoteCollapser.swift Scripts/check-reply-quotes.swift \
 	  -o "$(CURDIR)/.build/check-reply-quotes"
 	"$(CURDIR)/.build/check-reply-quotes" "$(CURDIR)/.build/reply-quotes-preview.png" \
 	  Packages/MailingoKit/Tests/EmailCoreTests/Fixtures/outlook-word-reply.html
 
-check-webview-reveal:
-	@mkdir -p "$(CURDIR)/.build/swiftcache" "$(CURDIR)/.build/webview-reveal-check"
+check-webview-reveal: webkit-check-libs
 	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  -emit-library -emit-module -module-name EmailCore \
-	  $$(find Packages/MailingoKit/Sources/EmailCore -name '*.swift') \
-	  -o "$(CURDIR)/.build/webview-reveal-check/libEmailCore.dylib"
-	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  -emit-library -emit-module -module-name TranslationCore \
-	  -I "$(CURDIR)/.build/webview-reveal-check" -L "$(CURDIR)/.build/webview-reveal-check" -lEmailCore \
-	  $$(find Packages/MailingoKit/Sources/TranslationCore -name '*.swift') \
-	  -o "$(CURDIR)/.build/webview-reveal-check/libTranslationCore.dylib"
-	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  -I "$(CURDIR)/.build/webview-reveal-check" -L "$(CURDIR)/.build/webview-reveal-check" \
-	  -lEmailCore -lTranslationCore \
-	  -Xlinker -rpath -Xlinker "$(CURDIR)/.build/webview-reveal-check" \
-	  App/EmailWebView.swift App/MailHeaderInjector.swift App/ReplyQuoteCollapser.swift \
-	  App/ImageTranslationBadgeInjector.swift Scripts/check-webview-reveal.swift \
+	  -I "$(WEBKIT_BUILD)" -L "$(WEBKIT_BUILD)" -lEmailCore -lTranslationCore \
+	  -Xlinker -rpath -Xlinker "$(WEBKIT_BUILD)" \
+	  $(WEBVIEW_SRCS) Scripts/check-webview-reveal.swift \
 	  -o "$(CURDIR)/.build/check-webview-reveal"
 	"$(CURDIR)/.build/check-webview-reveal"
 
-check-image-badge:
-	@mkdir -p "$(CURDIR)/.build/swiftcache" "$(CURDIR)/.build/webview-reveal-check"
+check-image-badge: webkit-check-libs
 	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  -emit-library -emit-module -module-name EmailCore \
-	  $$(find Packages/MailingoKit/Sources/EmailCore -name '*.swift') \
-	  -o "$(CURDIR)/.build/webview-reveal-check/libEmailCore.dylib"
-	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  -emit-library -emit-module -module-name TranslationCore \
-	  -I "$(CURDIR)/.build/webview-reveal-check" -L "$(CURDIR)/.build/webview-reveal-check" -lEmailCore \
-	  $$(find Packages/MailingoKit/Sources/TranslationCore -name '*.swift') \
-	  -o "$(CURDIR)/.build/webview-reveal-check/libTranslationCore.dylib"
-	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  -I "$(CURDIR)/.build/webview-reveal-check" -L "$(CURDIR)/.build/webview-reveal-check" \
-	  -lEmailCore -lTranslationCore \
-	  -Xlinker -rpath -Xlinker "$(CURDIR)/.build/webview-reveal-check" \
-	  App/EmailWebView.swift App/MailHeaderInjector.swift App/ReplyQuoteCollapser.swift \
-	  App/ImageTranslationBadgeInjector.swift Scripts/check-image-badge.swift \
+	  -I "$(WEBKIT_BUILD)" -L "$(WEBKIT_BUILD)" -lEmailCore -lTranslationCore \
+	  -Xlinker -rpath -Xlinker "$(WEBKIT_BUILD)" \
+	  $(WEBVIEW_SRCS) Scripts/check-image-badge.swift \
 	  -o "$(CURDIR)/.build/check-image-badge"
 	"$(CURDIR)/.build/check-image-badge"
 
@@ -142,14 +135,15 @@ check-render:
 	  Scripts/render-check.swift "$(CURDIR)/.build/render-check.png"
 	@open "$(CURDIR)/.build/render-check.png" 2>/dev/null || true
 
-.PHONY: check-responsive-layout
-check-responsive-layout:
-	@mkdir -p "$(CURDIR)/.build/swiftcache"
-	swiftc -module-cache-path "$(CURDIR)/.build/swiftcache" \
-	  $$(find Packages/MailingoKit/Sources/EmailCore -name '*.swift') \
+check-responsive-layout: webkit-check-libs
+	swiftc -parse-as-library -module-cache-path "$(CURDIR)/.build/swiftcache" \
+	  -I "$(WEBKIT_BUILD)" -L "$(WEBKIT_BUILD)" -lEmailCore \
+	  -Xlinker -rpath -Xlinker "$(WEBKIT_BUILD)" \
 	  Scripts/check-responsive-layout.swift -o "$(CURDIR)/.build/check-responsive-layout"
 	"$(CURDIR)/.build/check-responsive-layout"
 	"$(CURDIR)/.build/check-responsive-layout" Packages/MailingoKit/Tests/EmailCoreTests/Fixtures/layout-ticket.html
+
+check-webkit: check-responsive-layout check-reply-quotes check-webview-reveal check-image-badge
 
 # 生成 App 图标。
 #

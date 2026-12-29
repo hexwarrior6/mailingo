@@ -52,7 +52,7 @@ final class EmailResponsiveLayoutTests: XCTestCase {
         XCTAssertEqual(first, second, "二次注入不应产生重复的样式块")
     }
 
-    func testNewsletterColumnRatiosSurviveNestedTablesAndBadges() {
+    func testNewsletterColumnRatiosSurviveNestedTables() {
         let item = """
         <table style="width:610px"><tbody><tr>
         <td style="width:203.323px"><table width="203"><tr><td width="203">
@@ -61,14 +61,27 @@ final class EmailResponsiveLayoutTests: XCTestCase {
         <td style="width:406.677px"><table width="406"><tr><td>Event description</td></tr></table></td>
         </tr></tbody></table>
         """
-        let decorated = ImageTranslationOverlay.inject(into: item + item, badges: ["https://example.test/poster.png": .translate])
-        let output = EmailResponsiveLayout.inject(into: decorated)
+        let output = EmailResponsiveLayout.inject(into: item + item)
         XCTAssertEqual(output.components(separatedBy: "width:33.331639%;").count - 1, 2)
         XCTAssertEqual(output.components(separatedBy: "width:66.668361%;").count - 1, 2)
         XCTAssertEqual(output.components(separatedBy: "table-layout:fixed;").count - 1, 2)
         XCTAssertTrue(output.contains("<td width=\"203\">"), "Nested single-column cells retain their authored width")
-        XCTAssertTrue(output.contains("mailingo-imgtrans://"))
         XCTAssertEqual(output, EmailResponsiveLayout.inject(into: output))
+    }
+
+    func testInjectDefaultReadingMarginsIsIdempotentAndPlacedBeforeAuthorStyles() {
+        let input = "<html><head><style>body{margin:0;}</style></head><body><p>Hello</p></body></html>"
+        let first = EmailResponsiveLayout.injectDefaultReadingMargins(into: input)
+        let second = EmailResponsiveLayout.injectDefaultReadingMargins(into: first)
+
+        XCTAssertEqual(first, second)
+        XCTAssertTrue(first.hasPrefix("<html><head><style id=\"\(EmailResponsiveLayout.readingMarginStyleID)\">body { margin: 18px 24px 24px; }</style><style>body{margin:0;}</style>"))
+
+        let fragment = "<p>Plain</p>"
+        XCTAssertTrue(
+            EmailResponsiveLayout.injectDefaultReadingMargins(into: fragment)
+                .hasPrefix("<style id=\"\(EmailResponsiveLayout.readingMarginStyleID)\">")
+        )
     }
 
     func testAttributeWidthsAndPointWidthsPreserveRatios() {

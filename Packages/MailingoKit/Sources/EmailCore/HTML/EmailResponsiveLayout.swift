@@ -16,6 +16,34 @@ public enum EmailResponsiveLayout {
     /// 注入的样式标识。
     public static let styleID = "mailingo-responsive-layout"
 
+    /// 默认阅读边距样式标识。
+    public static let readingMarginStyleID = "mailingo-reading-margin"
+
+    /// 为未自行声明 `body` 边距的普通邮件提供与邮件头对齐的 24px 左右留白
+    ///（无 `!important` 且插在 `<head>` 最前，营销/票据邮件自带的 `margin: 0` 会自然覆盖）。
+    public static func injectDefaultReadingMargins(into html: String) -> String {
+        let marker = "id=\"\(readingMarginStyleID)\""
+        guard !html.contains(marker) else { return html }
+        let styleTag = "<style \(marker)>body { margin: 18px 24px 24px; }</style>"
+
+        if let headOpen = html.range(of: #"<head\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+            var out = html
+            out.insert(contentsOf: styleTag, at: headOpen.upperBound)
+            return out
+        }
+        if let htmlOpen = html.range(of: #"<html\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+            var out = html
+            out.insert(contentsOf: "<head>\(styleTag)</head>", at: htmlOpen.upperBound)
+            return out
+        }
+        if let doctype = html.range(of: #"<!doctype\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+            var out = html
+            out.insert(contentsOf: styleTag, at: doctype.upperBound)
+            return out
+        }
+        return styleTag + html
+    }
+
     /// 响应式布局 CSS 规则。
     ///
     /// 注意：为什么横向防溢出使用 `overflow-x: clip !important;` 并显式声明 `body { overflow-y: visible !important; }`：

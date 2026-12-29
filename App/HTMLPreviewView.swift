@@ -9,7 +9,7 @@ struct PreviewPane: View {
     var paneTag: String?
     /// 开发者模式统计副标题（字符数 / 段数）。
     let subtitle: String?
-    var header: InspectorModel.EmailHeaderMetadata?
+    var header: EmailHeaderMetadata?
     var subject: String?
     /// 双语模式下锁单行标题，保证左右两栏顶边像素级对齐；
     /// 单栏模式下放宽到两行，长标题更舒展。

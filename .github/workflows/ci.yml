@@ -17,3 +17,7 @@ jobs:
         run: make test
       - name: Check message storage
         run: make check-message-store
+      - name: Run WebKit regression checks
+        run: make check-webkit
+      - name: Build macOS app and Mail extension (unsigned)
+        run: make bootstrap && make build-unsigned

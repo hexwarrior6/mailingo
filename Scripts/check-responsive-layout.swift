@@ -1,5 +1,6 @@
-// Compile with EmailCore sources. Exercises actual WebKit layout without network requests.
+// Compile with EmailCore module. Exercises actual WebKit layout without network requests.
 import AppKit
+import EmailCore
 import WebKit
 
 private final class PosterHandler: NSObject, WKURLSchemeHandler {
@@ -21,7 +22,7 @@ private final class LayoutCheck: NSObject, WKNavigationDelegate {
     private let handler = PosterHandler()
     private var webView: WKWebView!
     private var window: NSWindow!
-    private var cases: [(Int, Bool)] = [1000, 610, 360, 280].flatMap { [($0, false), ($0, true)] }
+    private var cases: [Int] = [1000, 610, 360, 280]
     private var input = ""
 
     static func main() {
@@ -70,21 +71,12 @@ private final class LayoutCheck: NSObject, WKNavigationDelegate {
     }
 
     private func next() {
-        guard let (width, badges) = cases.first else {
+        guard let width = cases.first else {
             print("PASS: all layout cases passed")
             exit(0)
         }
         webView.setFrameSize(NSSize(width: width, height: 1100))
-        var html = input
-        if badges {
-            let regex = try! NSRegularExpression(pattern: #"src="mailingo-cid://([^"]+)""#)
-            let keys = regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { match -> (String, ImageTranslationOverlay.Badge)? in
-                guard let range = Range(match.range(at: 1), in: html) else { return nil }
-                return (String(html[range]), .translate)
-            }
-            html = ImageTranslationOverlay.inject(into: html, badges: Dictionary(uniqueKeysWithValues: keys))
-        }
-        webView.loadHTMLString(EmailResponsiveLayout.inject(into: html), baseURL: nil)
+        webView.loadHTMLString(EmailResponsiveLayout.inject(into: input), baseURL: nil)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -154,12 +146,12 @@ private final class LayoutCheck: NSObject, WKNavigationDelegate {
                   abs((values["wallet"] as? Double ?? 0) - 111) < 1,
                   (values["outside"] as? Int) == 0,
                   (values["overflow"] as? Double ?? 999) <= 1,
-                  current.0 < 640 || (values["right"] as? Double ?? 0) > (values["left"] as? Double ?? 0) + 200 else {
+                  current < 640 || (values["right"] as? Double ?? 0) > (values["left"] as? Double ?? 0) + 200 else {
                 print("FAIL ticket: \(current): \(String(describing: result)) \(String(describing: error))")
                 exit(1)
             }
             print("PASS ticket: \(current): \(values)")
-            if current == (1000, true) {
+            if current == 1000 {
                 self.webView.takeSnapshot(with: nil) { image, _ in
                     if let tiff = image?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
                        let data = rep.representation(using: .png, properties: [:]) {

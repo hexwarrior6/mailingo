@@ -43,15 +43,7 @@ public struct LLMTranslationConfiguration: Sendable {
 /// 通用 OpenAI 兼容的大模型翻译引擎（DeepSeek / 智谱 / Moonshot / OpenAI /
 /// SiliconFlow……凡是 chat/completions 兼容接口都能接）。
 ///
-/// PRODUCT.md §13 的模块草图早就画了它；协议侧 `hasFullContext = true`
-/// 的语义正是为它定义的 —— 管线**不剔除孤立虚词**，全部片段按文档顺序
-/// 拼成带编号的完整原文交给模型，让它在整封邮件的语境里翻，
-/// ` to `、`th` 这类被行内标签切开的虚词也能翻对。
-///
-/// 与 Apple 引擎的两点结构差异：
-/// - 不需要 `AppleTranslationSessionBroker`（那是 SwiftUI `.translationTask`
-///   的桥，HTTP 请求直接 `URLSession` 就行）；
-/// - 缓存命名空间 `id` 带上 host 与模型名 —— 换模型 = 换缓存，互不污染。
+/// 协议 DTO、参数兼容降级与 SSE 流式解析分别位于 `LLMProtocol.swift` 与 `LLMSSEParser.swift`。
 public struct LLMTranslationEngine: TranslationEngine {
 
     // MARK: - 引擎身份
@@ -68,7 +60,7 @@ public struct LLMTranslationEngine: TranslationEngine {
 
     // MARK: - 构造
 
-    private static let trace = Logger(subsystem: "com.zhuyuhao.Mailingo", category: "llm")
+    static let trace = Logger(subsystem: "com.zhuyuhao.Mailingo", category: "llm")
 
     /// 复用的共享 ephemeral 会话：避免每次计算 `effectiveEngine` 都新建并泄漏 URLSession，
     /// 同时允许同主机的 HTTP/2 连接复用；单次超时由每个 `URLRequest.timeoutInterval` 独立控制。
@@ -81,9 +73,9 @@ public struct LLMTranslationEngine: TranslationEngine {
 
     public let configuration: LLMTranslationConfiguration
     /// 测试注入点：真机复用 `sharedSession`（不共享 Cookie/磁盘缓存）。
-    private let session: URLSession
+    let session: URLSession
     /// 429 / 5xx / 坏 JSON 的重试间隔。测试里传 0.01 避免真睡。
-    private let retryDelay: TimeInterval
+    let retryDelay: TimeInterval
 
     public init(configuration: LLMTranslationConfiguration, session: URLSession? = nil, retryDelay: TimeInterval = 1.5) {
         self.configuration = configuration
@@ -226,7 +218,6 @@ public struct LLMTranslationEngine: TranslationEngine {
             let content = response.choices?.first?.message?.content ?? ""
             let finishReason = response.choices?.first?.finish_reason ?? "unknown"
             if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                // 空正文多半是输出被截断（finish_reason=length）——带上原因便于定位
                 throw Retryable(underlying: TranslationEngineError.engineFailed(
                     "模型返回了空内容（finish_reason=\(finishReason)）"
                 ))
@@ -278,214 +269,11 @@ public struct LLMTranslationEngine: TranslationEngine {
         return .success(payload.translations.map { ($0.id, $0.text) })
     }
 
-    private struct TranslationPayload: Decodable {
-        struct Item: Decodable {
-            let id: Int
-            let text: String
-        }
-        let translations: [Item]
-    }
-
-    // MARK: - HTTP
-
-    private struct ChatMessage: Encodable {
-        let role: String
-        let content: String
-    }
-
-    private struct Thinking: Encodable {
-        let type: String
-    }
-
-    private struct ResponseFormat: Encodable {
-        let type: String
-    }
-
-    /// 故意不发 `max_tokens` / `max_completion_tokens`：
-    /// - OpenAI GPT-5 / o 系列会直接 400 拒绝 `max_tokens`（要求 `max_completion_tokens`），
-    ///   而 DeepSeek 等兼容接口仍使用 `max_tokens`；
-    /// - 省略后所有主流 OpenAI 兼容服务商都按模型默认上限输出，也避免思考 token 挤占
-    ///   `verifyConnection` 之类的小预算导致空正文，并规避部分模型在
-    ///   `reasoning_effort: "none"` + `max_completion_tokens` 组合下的兼容问题。
-    private struct ChatCompletionRequest: Encodable {
-        let model: String
-        let messages: [ChatMessage]
-        let temperature: Double?
-        let response_format: ResponseFormat?
-        let thinking: Thinking?
-        let reasoning_effort: String?
-        let stream: Bool?
-    }
-
-    private struct StreamChunk: Decodable {
-        struct Choice: Decodable {
-            struct Delta: Decodable {
-                let content: String?
-            }
-            let delta: Delta?
-            let finish_reason: String?
-        }
-        let choices: [Choice]?
-        let error: APIErrorEnvelope.Detail?
-    }
-
-    struct APIErrorEnvelope: Decodable {
-        struct Detail: Decodable {
-            let message: String?
-            let param: String?
-            let code: String?
-            let type: String?
-        }
-        let error: Detail?
-    }
-
-    struct ChatCompletionResponse: Decodable {
-        struct Choice: Decodable {
-            struct Message: Decodable { let content: String? }
-            let message: Message?
-            let finish_reason: String?
-        }
-        let choices: [Choice]?
-        let error: APIErrorEnvelope.Detail?
-    }
-
-    /// 可降级的可选参数：某些模型/兼容端点会用 HTTP 400/422 拒绝这些字段，
-    /// 命中后自动剥离并按 endpoint+model 记住，避免后续分块重复试错。
-    enum OptionalParameter: String, CaseIterable, Sendable {
-        case temperature
-        case responseFormat = "response_format"
-        case thinking
-        case reasoningEffort = "reasoning_effort"
-        case stream
-    }
-
-    struct RequestOptions: Equatable, Sendable {
-        var includeTemperature: Bool
-        var includeResponseFormat: Bool
-        var includeThinking: Bool
-        var includeReasoningEffort: Bool
-        var includeStream: Bool
-
-        mutating func disable(_ parameter: OptionalParameter) {
-            switch parameter {
-            case .temperature: includeTemperature = false
-            case .responseFormat: includeResponseFormat = false
-            case .thinking: includeThinking = false
-            case .reasoningEffort: includeReasoningEffort = false
-            case .stream: includeStream = false
-            }
-        }
-
-        func includes(_ parameter: OptionalParameter) -> Bool {
-            switch parameter {
-            case .temperature: return includeTemperature
-            case .responseFormat: return includeResponseFormat
-            case .thinking: return includeThinking
-            case .reasoningEffort: return includeReasoningEffort
-            case .stream: return includeStream
-            }
-        }
-    }
-
-    /// 会话内的可选参数兼容性缓存（按 endpoint + model 隔离）。
-    private final class CompatibilityStore: @unchecked Sendable {
-        private let lock = NSLock()
-        private var unsupported: [String: Set<OptionalParameter>] = [:]
-
-        func unsupportedParameters(for key: String) -> Set<OptionalParameter> {
-            lock.lock(); defer { lock.unlock() }
-            return unsupported[key] ?? []
-        }
-
-        func markUnsupported(_ parameter: OptionalParameter, for key: String) {
-            lock.lock(); defer { lock.unlock() }
-            unsupported[key, default: []].insert(parameter)
-        }
-
-        func reset() {
-            lock.lock(); defer { lock.unlock() }
-            unsupported.removeAll()
-        }
-    }
-
-    private static let compatibilityStore = CompatibilityStore()
-
-    static func resetCompatibilityCache() {
-        compatibilityStore.reset()
-    }
-
-    private var compatibilityKey: String {
-        "\(Self.endpoint(baseURL: configuration.baseURL).absoluteString)|\(configuration.model.lowercased())"
-    }
-
-    /// DeepSeek V4.1 系列使用 `thinking: { type: "enabled" | "disabled" }` 开关思考；
-    /// 其余 OpenAI 兼容模型走标准的 `reasoning_effort: "medium" | "none"`。
-    /// 若托管方或模型不支持对应字段，兼容降级逻辑会在收到 400/422 后自动剥离并重试。
-    static func usesThinkingObject(forModel model: String) -> Bool {
-        model.lowercased().contains("deepseek")
-    }
-
-    private func defaultRequestOptions(expectsJSONObject: Bool, expectsStream: Bool) -> RequestOptions {
-        let skipped = Self.compatibilityStore.unsupportedParameters(for: compatibilityKey)
-        let usesThinking = Self.usesThinkingObject(forModel: configuration.model)
-        return RequestOptions(
-            // 启用推理时多数模型不接受自定义 temperature，直接省略避免多余 400。
-            includeTemperature: !configuration.thinkingEnabled && !skipped.contains(.temperature),
-            includeResponseFormat: expectsJSONObject && !skipped.contains(.responseFormat),
-            includeThinking: usesThinking && !skipped.contains(.thinking),
-            includeReasoningEffort: !usesThinking && !skipped.contains(.reasoningEffort),
-            includeStream: expectsStream && !skipped.contains(.stream)
-        )
-    }
-
-    private func chatRequest(
-        messages: [ChatMessage],
-        options: RequestOptions
-    ) throws -> URLRequest {
-        var request = URLRequest(url: Self.endpoint(baseURL: configuration.baseURL))
-        request.httpMethod = "POST"
-        request.timeoutInterval = configuration.timeout
-        request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(
-            ChatCompletionRequest(
-                model: configuration.model,
-                messages: messages,
-                temperature: options.includeTemperature ? 0.3 : nil,
-                response_format: options.includeResponseFormat ? ResponseFormat(type: "json_object") : nil,
-                thinking: options.includeThinking ? Thinking(type: configuration.thinkingEnabled ? "enabled" : "disabled") : nil,
-                reasoning_effort: options.includeReasoningEffort ? (configuration.thinkingEnabled ? "medium" : "none") : nil,
-                stream: options.includeStream ? true : nil
-            )
-        )
-        return request
-    }
-
-    /// base 地址 + `/chat/completions`。用户直接粘完整 endpoint 时按原样使用；
-    /// 兼容带不带 `/v1` 与尾斜杠的写法。
-    static func endpoint(baseURL: URL) -> URL {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return baseURL }
-        let path = components.path
-        if path.contains("chat/completions") { return baseURL }
-        if path.hasSuffix("/") {
-            components.path = path + "chat/completions"
-        } else {
-            components.path = path + "/chat/completions"
-        }
-        return components.url ?? baseURL
-    }
-
-    /// 可重试错误包装：429 / 5xx / 传输失败 / 200 但 JSON 无效。
-    private struct Retryable: Error { let underlying: Error }
-
-    /// 内部控制流：HTTP 400/422 明确拒绝某个可选参数时立即剥离重试。
-    private struct UnsupportedParameterError: Error {
-        let parameter: OptionalParameter
-    }
+    // MARK: - 重试与发送编排
 
     /// 统一重试骨架：可重试错误退避后**最多再试一次**（共 2 次尝试），
     /// 其余错误原样抛出。取消在睡眠后立即响应。
-    private func withRetry<T>(_ operation: () async throws -> T) async throws -> T {
+    func withRetry<T>(_ operation: () async throws -> T) async throws -> T {
         var attempt = 0
         while true {
             attempt += 1
@@ -504,7 +292,7 @@ public struct LLMTranslationEngine: TranslationEngine {
     }
 
     /// 发送请求；若服务商因可选参数不兼容返回 400/422，按参数逐项剥离并缓存后立即重发。
-    private func sendWithCompatibilityFallback(
+    func sendWithCompatibilityFallback(
         messages: [ChatMessage],
         expectsJSONObject: Bool,
         expectsStream: Bool,
@@ -553,7 +341,6 @@ public struct LLMTranslationEngine: TranslationEngine {
             if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
                 throw CancellationError()
             }
-            // 传输层失败（超时、断网）—— 可重试
             throw Retryable(underlying: TranslationEngineError.engineFailed("网络请求失败：\(error.localizedDescription)"))
         }
 
@@ -596,7 +383,6 @@ public struct LLMTranslationEngine: TranslationEngine {
             } catch let error as TranslationEngineError {
                 throw error
             } catch {
-                // 200 但内容不可解析 —— 模型偶发输出残缺，值得重试一次
                 throw Retryable(underlying: TranslationEngineError.engineFailed("模型返回内容无法解析：\(Self.prefix(data))"))
             }
         case 400, 422:
@@ -615,176 +401,5 @@ public struct LLMTranslationEngine: TranslationEngine {
         default:
             throw TranslationEngineError.engineFailed("HTTP \(httpResponse.statusCode)：\(Self.apiErrorMessage(data) ?? Self.prefix(data))")
         }
-    }
-
-    private func collectData(_ asyncBytes: URLSession.AsyncBytes) async throws -> Data {
-        var data = Data()
-        for try await byte in asyncBytes {
-            try Task.checkCancellation()
-            data.append(byte)
-        }
-        return data
-    }
-
-    private func collectSSEStream(
-        _ asyncBytes: URLSession.AsyncBytes,
-        maxContentCharacters: Int
-    ) async throws -> ChatCompletionResponse {
-        var content = ""
-        var finishReason: String?
-        var lineBuffer = Data()
-        let decoder = JSONDecoder()
-
-        do {
-            for try await byte in asyncBytes {
-                try Task.checkCancellation()
-                if byte == 0x0A { // '\n'
-                    if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
-                    let line = String(decoding: lineBuffer, as: UTF8.self)
-                    lineBuffer.removeAll(keepingCapacity: true)
-                    if try consumeSSELine(
-                        line,
-                        decoder: decoder,
-                        content: &content,
-                        finishReason: &finishReason,
-                        maxContentCharacters: maxContentCharacters
-                    ) {
-                        break
-                    }
-                } else {
-                    lineBuffer.append(byte)
-                }
-            }
-            if !lineBuffer.isEmpty {
-                if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
-                let line = String(decoding: lineBuffer, as: UTF8.self)
-                _ = try consumeSSELine(
-                    line,
-                    decoder: decoder,
-                    content: &content,
-                    finishReason: &finishReason,
-                    maxContentCharacters: maxContentCharacters
-                )
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let retryable as Retryable {
-            throw retryable
-        } catch let error as TranslationEngineError {
-            throw error
-        } catch {
-            let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
-                throw CancellationError()
-            }
-            throw Retryable(underlying: TranslationEngineError.engineFailed("流式响应中断：\(error.localizedDescription)"))
-        }
-
-        return ChatCompletionResponse(
-            choices: [
-                .init(
-                    message: .init(content: content),
-                    finish_reason: finishReason
-                )
-            ],
-            error: nil
-        )
-    }
-
-    /// 处理单行 SSE 数据；返回 `true` 表示收到 `[DONE]`。
-    private func consumeSSELine(
-        _ rawLine: String,
-        decoder: JSONDecoder,
-        content: inout String,
-        finishReason: inout String?,
-        maxContentCharacters: Int
-    ) throws -> Bool {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix(":") else { return false }
-        guard trimmed.hasPrefix("data:") else { return false }
-
-        let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payload == "[DONE]" { return true }
-        guard !payload.isEmpty, let data = payload.data(using: .utf8) else { return false }
-
-        let chunk: StreamChunk
-        do {
-            chunk = try decoder.decode(StreamChunk.self, from: data)
-        } catch {
-            // 部分兼容代理会夹杂非标准心跳事件，忽略非 JSON / 无关帧；若整段最终无正文会触发外层重试
-            return false
-        }
-        if let apiError = chunk.error {
-            throw TranslationEngineError.engineFailed(apiError.message ?? "服务商返回了错误")
-        }
-        if let choice = chunk.choices?.first {
-            if let piece = choice.delta?.content, !piece.isEmpty {
-                content.append(piece)
-                if content.count > maxContentCharacters {
-                    throw Retryable(underlying: TranslationEngineError.engineFailed(
-                        "模型输出异常冗长（超过 \(maxContentCharacters) 字符），已中止并重试"
-                    ))
-                }
-            }
-            if let reason = choice.finish_reason, !reason.isEmpty {
-                finishReason = reason
-            }
-        }
-        return false
-    }
-
-    static func rejectedOptionalParameter(in data: Data, options: RequestOptions) -> OptionalParameter? {
-        guard let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data),
-              let detail = envelope.error else {
-            return nil
-        }
-
-        if let param = detail.param?.lowercased() {
-            for candidate in OptionalParameter.allCases where options.includes(candidate) {
-                if param == candidate.rawValue || param.hasPrefix("\(candidate.rawValue).") {
-                    return candidate
-                }
-            }
-        }
-
-        guard let message = detail.message?.lowercased() else { return nil }
-        let rejectionMarkers = [
-            "unsupported",
-            "not supported",
-            "does not support",
-            "only the default",
-            "unknown parameter",
-            "unrecognized",
-            "not permitted",
-            "unexpected keyword",
-            "extra inputs",
-            "invalid parameter"
-        ]
-        guard rejectionMarkers.contains(where: { message.contains($0) }) else { return nil }
-
-        for candidate in OptionalParameter.allCases where options.includes(candidate) {
-            if message.contains(candidate.rawValue) {
-                return candidate
-            }
-        }
-        return nil
-    }
-
-    private func decode(_ data: Data) throws -> ChatCompletionResponse {
-        let response = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
-        if let apiError = response.error {
-            throw TranslationEngineError.engineFailed(apiError.message ?? "服务商返回了错误")
-        }
-        return response
-    }
-
-    private static func apiErrorMessage(_ data: Data) -> String? {
-        guard let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data),
-              let message = envelope.error?.message else { return nil }
-        return message
-    }
-
-    private static func prefix(_ data: Data) -> String {
-        String(decoding: data.prefix(300), as: UTF8.self)
     }
 }
