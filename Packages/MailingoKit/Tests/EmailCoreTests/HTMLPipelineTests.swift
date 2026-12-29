@@ -233,6 +233,42 @@ final class HTMLPipelineTests: XCTestCase {
         XCTAssertEqual(texts, ["Hello world", "Family 👨‍👩‍👧‍👦 \u{00A0}day"])
     }
 
+    /// 回归：营销邮件常在隐藏 preheader 的开标签 `>` 后紧跟 U+034F（Combining Grapheme Joiner）。
+    /// Swift 的 Character 会把 `>` 和 `\u{034F}` 合并成单个字素簇；若按 Character 找 `>`，
+    /// 会跳过开标签的 `>`、吞掉 `</div>`，导致整个正文被错算在隐藏 preheader 栈内而 0 段可译。
+    func testHiddenPreheaderStartingWithCombiningGraphemeJoinerDoesNotSwallowBody() throws {
+        let cgjPad = String(repeating: "\u{034F} \u{200C} \u{00A0} \u{2007} \u{FEFF} ", count: 40)
+        let html = """
+        <!DOCTYPE html>
+        <html><body>
+        <div style="display:none !important;visibility:hidden;font-size:1px;opacity:0;max-height:0px;overflow:hidden;">Hidden summary</div>
+        <div style="display:none !important;visibility:hidden;font-size:1px;opacity:0;max-height:0px;overflow:hidden;">\(cgjPad)</div>
+        <table><tr><td>Hi reader,</td></tr><tr><td>Get 30% off your first year.</td></tr></table>
+        <!-- comment -->\u{034F}<p>\u{034F}Offer expires soon.</p>
+        </body></html>
+        """
+
+        let analysis = EmailAnalysis(
+            decoded: DecodedEmail(),
+            originalHTML: html,
+            usedPlainTextFallback: false,
+            segments: try SegmentExtractor.extract(from: html)
+        )
+        XCTAssertEqual(
+            analysis.segments.map(\.sourceText),
+            ["Hi reader,", "Get 30% off your first year.", "Offer expires soon."]
+        )
+
+        let inspection = try EmailInspector.apply(
+            translations: [0: "你好，读者：", 1: "首年享 7 折优惠。", 2: "优惠即将到期。"],
+            to: analysis
+        )
+        XCTAssertTrue(inspection.fidelity.nonTextBytesIdentical, inspection.fidelity.detail)
+        XCTAssertTrue(inspection.fidelity.tagSequenceIdentical, inspection.fidelity.detail)
+        XCTAssertTrue(inspection.splicedHTML.contains("首年享 7 折优惠。"))
+        XCTAssertTrue(inspection.splicedHTML.contains("优惠即将到期。"))
+    }
+
     /// 未闭合的 `<` 不能把后面的正文整段吃掉。
     func testUnclosedAngleBracketDoesNotSwallowTheRest() throws {
         let html = "<p>a < b</p><p>second</p>"

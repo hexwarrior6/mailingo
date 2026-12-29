@@ -134,27 +134,32 @@ struct HTMLTokenizer {
     static func scan(in html: String, detectOutlookHistory: Bool) throws -> (
         runs: [TextRun], outlookHistoryMarker: String.Index?
     ) {
+        let utf8 = html.utf8
         var runs: [TextRun] = []
         var stack: [OpenElement] = []
-        var i = html.startIndex
+        var i = utf8.startIndex
         var quotedTail = false
         var outlookHistoryMarker: String.Index?
         var nextElementID = 0
 
-        while i < html.endIndex {
+        // 按 UTF-8 字节扫描 `<` / `>`，绝不按 Swift `Character`（扩展字素簇）扫描：
+        // 许多邮件在 `<div style="display:none">` 紧后面直接放 U+034F（Combining Grapheme Joiner），
+        // Swift 会把 `>` 与 `\u{034F}` 合并成单个 Character，导致 `firstIndex(of: ">")` 跳过开标签的 `>`、
+        // 吞掉整个 `</div>`，把后续整封邮件都错留在隐藏 preheader 栈内。
+        while i < utf8.endIndex {
             try Task.checkCancellation()
-            let ch = html[i]
+            let byte = utf8[i]
 
-            guard ch == "<" else {
+            guard byte == ltByte else {
                 // ── 文本节点：一路走到下一个 '<'
                 //
                 // 单个文本节点可能很长（一封信的正文就是一整段），所以这里也
                 // 要查取消 —— 光靠外层的"每个 token 查一次"在一段超长文本里
-                // 会漏掉。按字符数计数，而不是每字符都查（那会把扫描拖慢）。
+                // 会漏掉。按字节数计数，而不是每字节都查（那会把扫描拖慢）。
                 var j = i
                 var scanned = 0
-                while j < html.endIndex, html[j] != "<" {
-                    j = html.index(after: j)
+                while j < utf8.endIndex, utf8[j] != ltByte {
+                    j = utf8.index(after: j)
                     scanned += 1
                     if scanned >= 8192 {
                         try Task.checkCancellation()
@@ -174,30 +179,31 @@ struct HTMLTokenizer {
             }
 
             // ── 注释：整段跳过
-            if html[i...].hasPrefix("<!--") {
-                if let end = html.range(of: "-->", range: i..<html.endIndex) {
-                    i = end.upperBound
+            if utf8HasPrefix(utf8, at: i, bytes: commentOpenBytes) {
+                if let end = findCommentEnd(in: utf8, from: i) {
+                    i = end
                 } else {
-                    i = html.endIndex
+                    i = utf8.endIndex
                 }
                 continue
             }
 
             // ── DOCTYPE / 处理指令 / CDATA：跳到 '>'
-            if html[i...].hasPrefix("<!") || html[i...].hasPrefix("<?") {
-                if let gt = html[i...].firstIndex(of: ">") {
-                    i = html.index(after: gt)
+            if utf8HasPrefix(utf8, at: i, bytes: bangOpenBytes)
+                || utf8HasPrefix(utf8, at: i, bytes: piOpenBytes) {
+                if let gt = utf8[i...].firstIndex(of: gtByte) {
+                    i = utf8.index(after: gt)
                 } else {
-                    i = html.endIndex
+                    i = utf8.endIndex
                 }
                 continue
             }
 
             // ── 标签
-            guard let gt = html[i...].firstIndex(of: ">") else {
+            guard let gt = utf8[i...].firstIndex(of: gtByte) else {
                 // 落单的 '<' 没有闭合：当普通文本处理，别把后面的内容整段吃掉
                 runs.append(TextRun(
-                    range: i..<html.endIndex,
+                    range: i..<utf8.endIndex,
                     ancestorTags: stack.map(\.name),
                     blockAncestor: stack.last { blockLevelElements.contains($0.name) }
                         .map { BlockContext(tag: $0.name, elementID: $0.id) },
@@ -207,19 +213,23 @@ struct HTMLTokenizer {
                 break
             }
 
-            let inner = html[html.index(after: i)..<gt]   // 不含 '<' 和 '>'
-            let isClosing = inner.hasPrefix("/")
+            let afterLt = utf8.index(after: i)
+            let afterGt = utf8.index(after: gt)
+            let inner = html[afterLt..<gt]   // 不含 '<' 和 '>'
+            let isClosing = afterLt < gt && utf8[afterLt] == slashByte
 
             if isClosing {
-                let name = tagName(from: inner.dropFirst())
+                let nameStart = utf8.index(after: afterLt)
+                let name = tagName(from: html[nameStart..<gt])
                 // 宽松闭合：往下找最近的同名标签，把它及其内层一起弹出。
                 // 真实邮件里标签经常不配对，严格的栈会越走越歪。
                 if let idx = stack.lastIndex(where: { $0.name == name }) {
                     stack.removeSubrange(idx...)
                 }
             } else {
-                let isSelfClosing = inner.hasSuffix("/")
-                let name = tagName(from: isSelfClosing ? inner.dropLast() : inner)
+                let isSelfClosing = afterLt < gt && utf8[utf8.index(before: gt)] == slashByte
+                let bodyEnd = isSelfClosing ? utf8.index(before: gt) : gt
+                let name = tagName(from: html[afterLt..<bodyEnd])
                 let opensContainer = !isSelfClosing && !voidElements.contains(name) && !name.isEmpty
                 let attributes = opensContainer ? ReplyQuotePolicy.attributes(in: String(inner)) : [:]
 
@@ -227,14 +237,14 @@ struct HTMLTokenizer {
                    opensContainer || name == "hr",
                    ReplyQuotePolicy.isOutlookDivider(name: name, attributes: attributes),
                    !stack.contains(where: { $0.isReplyQuote || $0.name == "blockquote" || $0.name == "head" }),
-                   ReplyQuotePolicy.hasOutlookHeader(in: html[html.index(after: gt)...]) {
+                   ReplyQuotePolicy.hasOutlookHeader(in: html[afterGt...]) {
                     // Insert the display marker immediately after the tag name, including for <hr/>.
-                    outlookHistoryMarker = html.index(inner.startIndex, offsetBy: name.count)
+                    outlookHistoryMarker = utf8.index(afterLt, offsetBy: name.utf8.count)
                     quotedTail = true
                 }
 
                 if opensContainer {
-                    // 用 '<' 的偏移作为这个元素的唯一身份
+                    // 用递增 elementID 作为这个元素的唯一身份
                     if ReplyQuotePolicy.startsQuotedTail(attributes) { quotedTail = true }
                     nextElementID += 1
                     stack.append(OpenElement(
@@ -246,8 +256,7 @@ struct HTMLTokenizer {
                     if skippedContentElements.contains(name) {
                         // 内容整体跳过，但要先把这一段"消化"掉，
                         // 否则里面的 '<' 会被误判成标签。
-                        let afterOpen = html.index(after: gt)
-                        if let closeRange = findClosingTag(name, in: html, from: afterOpen) {
+                        if let closeRange = findClosingTag(name, in: html, from: afterGt) {
                             // 弹出刚压入的这个标签
                             if stack.last?.name == name { stack.removeLast() }
                             i = closeRange
@@ -260,7 +269,7 @@ struct HTMLTokenizer {
                 }
             }
 
-            i = html.index(after: gt)
+            i = afterGt
         }
 
         return (runs, outlookHistoryMarker)
@@ -271,7 +280,7 @@ struct HTMLTokenizer {
     /// 用来做保真自检 —— 切片前后骨架必须完全一致，等价于
     /// 「非文本字节 100% 未变」这条 §6 的强断言。
     static func skeleton(of html: String, placeholder: Character = "\u{FFFC}") throws -> String {
-        try skeleton(from: try textRuns(in: html), in: html, placeholder: placeholder)
+        skeleton(from: try textRuns(in: html), in: html, placeholder: placeholder)
     }
 
     /// 从**已经算好的**文本节点拼骨架。
@@ -301,29 +310,68 @@ struct HTMLTokenizer {
 
     /// 标签序列（含属性原文），用于断言结构未变。
     static func tagSequence(in html: String) throws -> [String] {
+        let utf8 = html.utf8
         var tags: [String] = []
-        var i = html.startIndex
+        var i = utf8.startIndex
 
-        while i < html.endIndex {
+        while i < utf8.endIndex {
             try Task.checkCancellation()
-            guard let lt = html[i...].firstIndex(of: "<") else { break }
+            guard let lt = utf8[i...].firstIndex(of: ltByte) else { break }
 
-            if html[lt...].hasPrefix("<!--") {
-                if let end = html.range(of: "-->", range: lt..<html.endIndex) {
-                    tags.append(String(html[lt..<end.upperBound]))
-                    i = end.upperBound
+            if utf8HasPrefix(utf8, at: lt, bytes: commentOpenBytes) {
+                if let end = findCommentEnd(in: utf8, from: lt) {
+                    tags.append(String(html[lt..<end]))
+                    i = end
                 } else { break }
                 continue
             }
 
-            guard let gt = html[lt...].firstIndex(of: ">") else { break }
-            tags.append(String(html[lt...gt]))
-            i = html.index(after: gt)
+            guard let gt = utf8[lt...].firstIndex(of: gtByte) else { break }
+            let afterGt = utf8.index(after: gt)
+            tags.append(String(html[lt..<afterGt]))
+            i = afterGt
         }
         return tags
     }
 
     // MARK: - 辅助
+
+    private static let ltByte = UInt8(ascii: "<")
+    private static let gtByte = UInt8(ascii: ">")
+    private static let slashByte = UInt8(ascii: "/")
+    private static let dashByte = UInt8(ascii: "-")
+    private static let commentOpenBytes: [UInt8] = [UInt8(ascii: "<"), UInt8(ascii: "!"), UInt8(ascii: "-"), UInt8(ascii: "-")]
+    private static let bangOpenBytes: [UInt8] = [UInt8(ascii: "<"), UInt8(ascii: "!")]
+    private static let piOpenBytes: [UInt8] = [UInt8(ascii: "<"), UInt8(ascii: "?")]
+
+    private static func utf8HasPrefix(_ utf8: String.UTF8View, at start: String.Index, bytes: [UInt8]) -> Bool {
+        var cursor = start
+        for expected in bytes {
+            guard cursor < utf8.endIndex, utf8[cursor] == expected else { return false }
+            cursor = utf8.index(after: cursor)
+        }
+        return true
+    }
+
+    /// 找到注释闭合 `-->` 之后的 UTF-8 索引（不受紧随其后的组合字符影响）。
+    private static func findCommentEnd(in utf8: String.UTF8View, from openStart: String.Index) -> String.Index? {
+        guard var cursor = utf8.index(openStart, offsetBy: commentOpenBytes.count, limitedBy: utf8.endIndex) else {
+            return nil
+        }
+        while cursor < utf8.endIndex {
+            if utf8[cursor] == dashByte {
+                let second = utf8.index(after: cursor)
+                if second < utf8.endIndex, utf8[second] == dashByte {
+                    let third = utf8.index(after: second)
+                    if third < utf8.endIndex, utf8[third] == gtByte {
+                        return utf8.index(after: third)
+                    }
+                }
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return nil
+    }
 
     /// 从 `<div class="x">` 的 `div class="x"` 里取 `div`，统一小写。
     private static func tagName(from body: Substring) -> String {
@@ -338,25 +386,45 @@ struct HTMLTokenizer {
         return name.lowercased()
     }
 
-    /// 找到 `</name ...>` 结束后的位置（大小写不敏感）。
+    /// 找到 `</name ...>` 结束后的位置（大小写不敏感，按 UTF-8 扫描避免 `>` 与组合字符合并）。
     private static func findClosingTag(
         _ name: String,
         in html: String,
         from start: String.Index
     ) -> String.Index? {
-        var searchStart = start
-        let needle = "</" + name
-        while searchStart < html.endIndex {
-            guard let found = html.range(of: needle, options: .caseInsensitive, range: searchStart..<html.endIndex) else {
-                return nil
+        let utf8 = html.utf8
+        let targetBytes = Array(name.lowercased().utf8)
+        var cursor = start
+
+        while cursor < utf8.endIndex {
+            guard let lt = utf8[cursor...].firstIndex(of: ltByte) else { return nil }
+            let slash = utf8.index(after: lt)
+            guard slash < utf8.endIndex else { return nil }
+            if utf8[slash] == slashByte {
+                var idx = utf8.index(after: slash)
+                var matched = true
+                for expected in targetBytes {
+                    guard idx < utf8.endIndex else { matched = false; break }
+                    var b = utf8[idx]
+                    if b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") { b += 32 }
+                    if b != expected { matched = false; break }
+                    idx = utf8.index(after: idx)
+                }
+                if matched {
+                    let boundaryOK: Bool = {
+                        guard idx < utf8.endIndex else { return true }
+                        let b = utf8[idx]
+                        let isAlpha = (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z"))
+                            || (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
+                        let isDigit = b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9")
+                        return !isAlpha && !isDigit
+                    }()
+                    if boundaryOK, let gt = utf8[idx...].firstIndex(of: gtByte) {
+                        return utf8.index(after: gt)
+                    }
+                }
             }
-            // 确认边界，避免把 `</scriptfoo>` 当成 `</script>`
-            let after = found.upperBound
-            if after == html.endIndex || !(html[after].isLetter || html[after].isNumber) {
-                guard let gt = html[after...].firstIndex(of: ">") else { return nil }
-                return html.index(after: gt)
-            }
-            searchStart = found.upperBound
+            cursor = slash
         }
         return nil
     }

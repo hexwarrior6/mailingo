@@ -42,7 +42,8 @@ public struct CacheKey: Hashable, Sendable {
     /// 当前切片管线的版本。改了 SegmentExtractor / HTMLSplicer 就要 +1。
     /// v2：裸域名不再作为片段（此前一行 `github.com` 会污染语言检测，见 SegmentExtractor）。
     /// v5：跳过永久隐藏的邮件 preheader 并剥离不可见 Unicode 填充符，避免 LLM 编号错位与复读退化。
-    public static let currentPipelineVersion = 5
+    /// v6：HTMLTokenizer 改按 UTF-8 字节扫描 `<`/`>`，修复 `>` 后紧跟 U+034F 时吞掉 `</div>` 导致正文 0 段提取的缓存污染。
+    public static let currentPipelineVersion = 6
 }
 
 /// 缓存的清理策略（用户可在设置里改）。
