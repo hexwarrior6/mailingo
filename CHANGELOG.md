@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Hover Image Translation Pill**: Replaced permanently injected HTML `<span>` image badges with a Shadow DOM dark frosted-glass floating pill anchored tightly to the bottom-right corner (`6px` inset) of qualifying visible images (`≥ 160×100`, excluding narrow logos, small icons, GIFs, and hidden images) without mutating email DOM. Displays a compact fixed-width (`68×24`) scanning-frame icon (`译此图` / `翻译中`, without popping the top progress banner), plays a bidirectional feathered diagonal light-sweep wipe when revealing translations (left-to-right) or restoring originals (right-to-left), shrinks to a `18×18` standalone checkmark dot once translated, smoothly expands to `68×24` (`看原图`) on hover, and swaps translated/original image sources in-place without reloading the page.
+
 ### Fixed
 - **Same-Language Skip**: Automatically skipped translation when an email is already in the target language (distinguishing Simplified vs. Traditional Chinese scripts and guarding against mixed-language emails so bilingual content is never missed), avoiding unnecessary LLM calls and Apple Translation same-language errors while keeping `⌘R` Retranslate available as a manual override.
 - **Blank Email View on Slow Tracking Pixels**: Revealed `EmailWebView` as soon as the DOM, injected header, and reply-quote disclosures are ready (with a short fallback timer and navigation failure/crash recovery) instead of waiting for `didFinish`, preventing emails with slow or hanging remote subresources (such as read-duration tracking pixels) from staying blank for tens of seconds.

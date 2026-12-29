@@ -292,15 +292,6 @@ struct EmailInspectionView: View {
                 Spacer()
             }
 
-        case .imageRunning:
-            noticePill(color: .accentColor) {
-                ProgressView().controlSize(.small)
-                Text("正在翻译图片…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-
         case .failed(let message):
             noticePill(color: .orange) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -502,7 +493,6 @@ struct EmailInspectionView: View {
         }()
         let isTranslating: Bool = {
             if case .running = model.translationStatus { return true }
-            if case .imageRunning = model.translationStatus { return true }
             return false
         }()
         let tag: String? = {
@@ -543,6 +533,8 @@ struct EmailInspectionView: View {
         }
         if allowsRemoteContent {
             for url in RemoteContentScanner.remoteImageURLs(in: inspection.splicedHTML) {
+                // 动态 GIF 不支持图片翻译（如倒计时横幅），直接排除
+                if URL(string: url)?.pathExtension.lowercased() == "gif" { continue }
                 badges[url] = .translate
             }
         }

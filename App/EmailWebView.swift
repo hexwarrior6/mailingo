@@ -78,10 +78,17 @@ struct EmailWebView: NSViewRepresentable {
         configuration.setURLSchemeHandler(coordinator, forURLScheme: ImageTranslationOverlay.outputScheme)
         // DOM 就绪回执：在 .defaultClient 世界运行（与 MailHeaderInjector / ReplyQuoteCollapser 同世界），
         // 即使 allowsContentJavaScript = false 也能在 DOM 解析完成时立刻通知宿主显影，不被慢远程图片卡住。
+        let messageProxy = WeakScriptMessageHandler(target: coordinator)
         configuration.userContentController.add(
-            WeakScriptMessageHandler(target: coordinator),
+            messageProxy,
             contentWorld: .defaultClient,
             name: domReadyMessageName
+        )
+        // 图片翻译浮标点击回执（同样在 .defaultClient 世界，无需邮件 JS 或改写 HTML <a>）。
+        configuration.userContentController.add(
+            messageProxy,
+            contentWorld: .defaultClient,
+            name: ImageTranslationBadgeInjector.actionMessageName
         )
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -125,6 +132,10 @@ struct EmailWebView: NSViewRepresentable {
         private var inlineResources: [String: InlineResource]
         /// 图片翻译的呈现层：角标决定按钮文案，results 决定 cid 取哪份图源。
         private var presentation: ImageTranslationPresentation?
+        /// 当前邮件内已见过的译文图缓存，确保点击「看原图」触发反向扫光动画期间
+        /// `mailingo-imgout://` 仍可由 scheme handler 稳定供图，不出现闪断。
+        private var retainedImageResults: [String: TranslatedImage] = [:]
+        private var lastImageBadgePayload: ImageTranslationBadgeInjector.Payload?
         private var headerPayload: MailHeaderInjector.Payload?
         private var lastHeaderPayload: MailHeaderInjector.Payload?
         private var shouldFadeInOnReveal = false
@@ -139,13 +150,11 @@ struct EmailWebView: NSViewRepresentable {
         private var lastSourceHTML = ""
         private var loadedRenderedHTML: String?
 
-        // 缓存：对同一份 sourceHTML，EmailAutolink.linkify 和 CIDReferenceRewriter.rewrite
-        // 的中间产物完全不依赖角标，长邮件可直接复用，避免每次更新耗费数百毫秒重分词。
+        // 缓存：对同一份 sourceHTML，完整渲染副本不依赖图片翻译角标（角标改为 Shadow DOM 悬浮层），
+        // 长邮件直接复用，切换图片翻译状态时完全不再重载 HTML。
         private var cachedBaseSourceHTML: String?
         private var cachedBaseHTML: String?
-        // 缓存：对同一份 (sourceHTML, badges)，完整渲染的 HTML 可直接复用，避免在 updateNSView 时同步重复计算
         private var cachedPreparedSourceHTML: String?
-        private var cachedPreparedBadges: [String: ImageTranslationOverlay.Badge]?
         private var cachedPreparedHTML: String?
 
         /// 同一封邮件内的增量重载（角标/图源变化）要**恢复滚动位置**：
@@ -194,6 +203,11 @@ struct EmailWebView: NSViewRepresentable {
             self.currentHTML = html
             self.inlineResources = inlineResources
             self.presentation = presentation
+            if let results = presentation?.results {
+                for (key, value) in results {
+                    retainedImageResults[key] = value
+                }
+            }
             self.headerPayload = headerPayload
 
             if appliedRemotePolicy != allowsRemoteContent {
@@ -217,6 +231,18 @@ struct EmailWebView: NSViewRepresentable {
                     completionHandler: nil
                 )
             }
+
+            // 图片翻译状态变化（悬停点击 → 翻译中 → 已翻译原位换图 → 看原图）全部走 Shadow DOM 原位更新，
+            // 绝不重载整页 HTML，滚动位置天然不动、动画丝滑连贯。
+            if loadedRenderedHTML != nil {
+                let nextBadgePayload = presentation.map { ImageTranslationBadgeInjector.Payload.make(from: $0.badges) }
+                if nextBadgePayload != lastImageBadgePayload {
+                    lastImageBadgePayload = nextBadgePayload
+                    let js = nextBadgePayload.map { ImageTranslationBadgeInjector.updateScript(payload: $0) }
+                        ?? ImageTranslationBadgeInjector.removeScript
+                    webView?.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+                }
+            }
         }
 
         // MARK: 加载
@@ -232,18 +258,19 @@ struct EmailWebView: NSViewRepresentable {
             // 宁可多等一个异步回合，也不能先放请求出去。
             if appliedRemotePolicy == false, !isBlockingInPlace { return }
 
-            let currentBadges = presentation?.badges ?? [:]
-            // 若源 HTML 与角标均未发生变化且已有加载好的渲染副本，无需重新推导或重新加载
+            // 若源 HTML 未发生变化且已有加载好的渲染副本，无需重新推导或重新加载
             if currentHTML == lastSourceHTML,
-               currentBadges == cachedPreparedBadges,
                loadedRenderedHTML != nil {
                 return
+            }
+            if currentHTML != lastSourceHTML {
+                retainedImageResults = presentation?.results ?? [:]
             }
 
             let rendered = prepareRenderedHTML(from: currentHTML)
             guard loadedRenderedHTML != rendered else { return }
 
-            // 同一封邮件（源 HTML 未变）的增量重载 → 记住滚动位置，加载完恢复；
+            // 同一封邮件（源 HTML 未变）的增量重载（如切换远程图片策略）→ 记住滚动位置，加载完恢复；
             // 换了新邮件 → 正常从顶部开始。
             // 读滚动位置用 evaluateJavaScript（页面 JS 禁用时它依然可用，公开 API）
             let sameEmail = (currentHTML == lastSourceHTML)
@@ -273,7 +300,7 @@ struct EmailWebView: NSViewRepresentable {
         }
 
         /// 基础渲染副本（纯文本超链接转换 + cid: 资源改写）。
-        /// 这一步与角标无关，且在长邮件上（例如数百 KB 的 Newsletter）耗时较大，只要源 HTML 未变就坚决复用。
+        /// 这一步在长邮件上（例如数百 KB 的 Newsletter）耗时较大，只要源 HTML 未变就坚决复用。
         private func basePreparedHTML(from sourceHTML: String) -> String {
             if sourceHTML == cachedBaseSourceHTML, let cached = cachedBaseHTML {
                 return cached
@@ -287,26 +314,19 @@ struct EmailWebView: NSViewRepresentable {
         }
 
         /// 准备要在 WebKit 中渲染的临时 HTML 副本。
-        /// 纯文本链接自动包装为超链接、重写 cid: 资源、注入图片翻译角标、注入响应式排版样式。
+        /// 纯文本链接自动包装为超链接、重写 cid: 资源、注入响应式排版样式。
+        /// 图片翻译浮标改由 Shadow DOM 独立挂载，不再改写邮件内的 `<img>` / `<a>` DOM。
         private func prepareRenderedHTML(from sourceHTML: String) -> String {
-            let currentBadges = presentation?.badges ?? [:]
             if sourceHTML == cachedPreparedSourceHTML,
-               currentBadges == cachedPreparedBadges,
                let cached = cachedPreparedHTML {
                 return cached
             }
 
             let base = basePreparedHTML(from: sourceHTML)
             let rendered = Self.injectDefaultReadingMargins(
-                into: EmailResponsiveLayout.inject(
-                    into: ImageTranslationOverlay.inject(
-                        into: base,
-                        badges: currentBadges
-                    )
-                )
+                into: EmailResponsiveLayout.inject(into: base)
             )
             cachedPreparedSourceHTML = sourceHTML
-            cachedPreparedBadges = currentBadges
             cachedPreparedHTML = rendered
             return rendered
         }
@@ -369,6 +389,17 @@ struct EmailWebView: NSViewRepresentable {
                 forMainFrameOnly: true,
                 in: .defaultClient
             ))
+            if let badgePayload = presentation.map({ ImageTranslationBadgeInjector.Payload.make(from: $0.badges) }) {
+                lastImageBadgePayload = badgePayload
+                controller.addUserScript(WKUserScript(
+                    source: ImageTranslationBadgeInjector.script(payload: badgePayload),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true,
+                    in: .defaultClient
+                ))
+            } else {
+                lastImageBadgePayload = nil
+            }
             controller.addUserScript(WKUserScript(
                 source: """
                 (() => {
@@ -404,6 +435,12 @@ struct EmailWebView: NSViewRepresentable {
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
+            if message.name == ImageTranslationBadgeInjector.actionMessageName {
+                if let key = message.body as? String, !key.isEmpty {
+                    presentation?.onAction(key)
+                }
+                return
+            }
             guard message.name == EmailWebView.domReadyMessageName else { return }
             let generation: Int
             if let intValue = message.body as? Int {
@@ -506,11 +543,11 @@ struct EmailWebView: NSViewRepresentable {
                 return
             }
 
-            // 译文图源（mailingo-imgout://）：只有翻译完成后才会有请求，
-            // 供给渲染好的译文整图
+            // 译文图源（mailingo-imgout://）：翻译完成后供给渲染好的译文整图；
+            // 切回原图的反向过渡期间回退读取同一邮件内的 retainedImageResults。
             if url.scheme == ImageTranslationOverlay.outputScheme {
                 guard let cid = ImageTranslationOverlay.contentID(fromOutputURL: url),
-                      let translated = presentation?.results[cid] else {
+                      let translated = presentation?.results[cid] ?? retainedImageResults[cid] else {
                     urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
                     return
                 }
@@ -586,6 +623,15 @@ struct EmailWebView: NSViewRepresentable {
                     }
                     self?.applyScrollRestore()
                     self?.scheduleScrollRestoration()
+                    if let badgePayload = self?.presentation.map({ ImageTranslationBadgeInjector.Payload.make(from: $0.badges) }) {
+                        self?.lastImageBadgePayload = badgePayload
+                        webView.evaluateJavaScript(
+                            ImageTranslationBadgeInjector.updateScript(payload: badgePayload),
+                            in: nil,
+                            in: .defaultClient,
+                            completionHandler: nil
+                        )
+                    }
                     self?.revealIfNeeded(generation: generation, reason: "didFinish")
                 }
             }

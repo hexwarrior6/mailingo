@@ -125,7 +125,6 @@ private struct TranslationSettingsView: View {
             // 语言包行数据是快照：翻译落回空闲（可能刚装好一个语言包）时重新对表
             let wasBusy: Bool = {
                 if case .running = oldValue { return true }
-                if case .imageRunning = oldValue { return true }
                 return false
             }()
             if wasBusy, case .idle = newValue {
