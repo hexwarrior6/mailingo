@@ -40,6 +40,7 @@ private final class ImageBadgeCheck {
     private let inlineResources: [String: InlineResource]
     private let translatedPoster: TranslatedImage
     private var clickedKeys: [String] = []
+    private var readyTimer: Timer?
 
     init() {
         let posterPNG = makeSolidPNG(width: 480, height: 220, r: 28, g: 46, b: 84)
@@ -92,7 +93,7 @@ private final class ImageBadgeCheck {
     }
 
     func start() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0) { [weak self] in
             self?.fail("timed out")
         }
         pushState(badges: [
@@ -102,8 +103,41 @@ private final class ImageBadgeCheck {
             "hidden@mail": .translate
         ], results: [:])
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
-            self?.runStep1IdleAndFiltering()
+        waitUntilInitialDocumentReady()
+    }
+
+    private func waitUntilInitialDocumentReady() {
+        let started = Date()
+        readyTimer?.invalidate()
+        readyTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if Date().timeIntervalSince(started) > 10.0 {
+                    self.fail("initial document/Shadow DOM overlay did not become ready")
+                    return
+                }
+                self.webView.evaluateJavaScript(
+                    """
+                    (() => {
+                        const poster = document.getElementById('poster');
+                        const host = document.getElementById('mailingo-img-overlay-host');
+                        const btn = host?.shadowRoot?.querySelector('button.cap');
+                        return !!(poster && poster.complete && poster.naturalWidth > 0 && btn);
+                    })()
+                    """,
+                    in: nil,
+                    in: .defaultClient
+                ) { [weak self] result in
+                    Task { @MainActor in
+                        guard let self, self.readyTimer != nil else { return }
+                        if case .success(let ready as Bool) = result, ready {
+                            self.readyTimer?.invalidate()
+                            self.readyTimer = nil
+                            self.runStep1IdleAndFiltering()
+                        }
+                    }
+                }
+            }
         }
     }
 
