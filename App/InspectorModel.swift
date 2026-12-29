@@ -78,6 +78,8 @@ final class InspectorModel: ObservableObject {
         case stored
         /// 用户点了「重新翻译」，这次没查缓存。
         case bypassed
+        /// 原文已是目标语言，已自动跳过翻译（未请求引擎）。
+        case skippedSameLanguage
     }
     @Published private(set) var cacheStatus: CacheStatus = .unknown
 
@@ -1291,6 +1293,32 @@ final class InspectorModel: ObservableObject {
             else { return }
             inspection = applied
             translationStatus = .failed("这封邮件没有提取到可翻译的片段")
+            return
+        }
+
+        // ── 同语种短路 ──────────────────────────────────────────
+        // 邮件本身已是目标语言时直接展示原文，不浪费 LLM 额度，也避免 Apple 翻译报
+        // "不支持的语言对"。用户显式点「重新翻译」（⌘R）时会绕过此跳过，保留强制入口。
+        if !ignoringCache,
+           isShowingRealTranslation,
+           LanguageDetector.isAlreadyTargetLanguage(
+               segments: engineSegments,
+               sourceLanguage: sourceLanguage,
+               targetLanguage: targetLanguage
+           ) {
+            guard runToken == token else { return }
+            trace.notice(
+                "原文已是目标语言（\(self.targetLanguage.minimalIdentifier, privacy: .public)）→ 跳过翻译"
+            )
+            if inspection == nil,
+               let applied = try? await applyOffMainThread(translations: [:], to: analysis) {
+                guard runToken == token else { return }
+                inspection = applied
+            }
+            translatedSubject = nil
+            translationStatus = .idle
+            cacheStatus = .skippedSameLanguage
+            maybeAutoTranslateImages()
             return
         }
 

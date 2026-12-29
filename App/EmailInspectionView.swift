@@ -625,6 +625,7 @@ struct EmailInspectionView: View {
         case .missed: ("缓存未命中", .secondary)
         case .stored: ("已写入缓存", .blue)
         case .bypassed: ("已绕过缓存", .orange)
+        case .skippedSameLanguage: ("已是目标语言（跳过）", .teal)
         }
     }
 

@@ -114,6 +114,134 @@ final class TranslationCoreTests: XCTestCase {
         XCTAssertEqual(LanguageDetector.detect(in: analysis.segments)?.languageCode?.identifier, "en")
     }
 
+    // MARK: - 同语种跳过判定
+
+    func testSameLanguageMatchesEquivalentIdentifiersAndSeparatesChineseScripts() {
+        XCTAssertTrue(LanguageDetector.isSameLanguage(Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "zh")))
+        XCTAssertTrue(LanguageDetector.isSameLanguage(Locale.Language(identifier: "zh-CN"), Locale.Language(identifier: "zh-Hans")))
+        XCTAssertTrue(LanguageDetector.isSameLanguage(Locale.Language(identifier: "zh-Hant"), Locale.Language(identifier: "zh-TW")))
+        XCTAssertTrue(LanguageDetector.isSameLanguage(Locale.Language(identifier: "zh-HK"), Locale.Language(identifier: "zh-Hant")))
+        XCTAssertFalse(LanguageDetector.isSameLanguage(Locale.Language(identifier: "zh-Hant"), Locale.Language(identifier: "zh")))
+        XCTAssertFalse(LanguageDetector.isSameLanguage(Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "zh-TW")))
+        XCTAssertTrue(LanguageDetector.isSameLanguage(Locale.Language(identifier: "en-US"), Locale.Language(identifier: "en-GB")))
+        XCTAssertFalse(LanguageDetector.isSameLanguage(Locale.Language(identifier: "ja"), Locale.Language(identifier: "zh")))
+    }
+
+    func testAlreadyTargetLanguageSkipsPureSimplifiedChineseWithMinorBoilerplate() {
+        let segments = [
+            makeSegment(id: -1, text: "入金成功提醒"),
+            makeSegment(id: 0, text: "尊敬的客户，您存入的资金已到账，请登录 Tiger Trade APP 查看出入金记录。"),
+            makeSegment(id: 1, text: "此为系统自动发送的邮件，请勿直接回复；如有疑问请联系客户服务。"),
+            makeSegment(id: 2, text: "click to unsubscribe")
+        ]
+
+        XCTAssertTrue(LanguageDetector.isAlreadyTargetLanguage(
+            segments: segments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+        XCTAssertTrue(LanguageDetector.isAlreadyTargetLanguage(
+            segments: segments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh-Hans")
+        ))
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: segments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh-TW")
+        ))
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: segments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "en")
+        ))
+    }
+
+    func testAlreadyTargetLanguageDoesNotSkipTraditionalChineseForSimplifiedTarget() {
+        let segments = [
+            makeSegment(id: -1, text: "帳戶安全通知"),
+            makeSegment(id: 0, text: "親愛的用戶您好，我們偵測到您的帳號於新裝置登入，請儘速確認這項操作是否為您本人所為。")
+        ]
+
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: segments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+        XCTAssertTrue(LanguageDetector.isAlreadyTargetLanguage(
+            segments: segments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh-TW")
+        ))
+    }
+
+    func testAlreadyTargetLanguageDoesNotSkipBilingualOrMixedLanguageEmails() {
+        // 中文邮件里夹杂整段英文正文 → 不能漏翻
+        let chineseWithEnglishBody = [
+            makeSegment(id: -1, text: "本周活动通知"),
+            makeSegment(id: 0, text: "尊敬的同学，您好，以下是本周学院精选活动的最新安排，欢迎报名参加。"),
+            makeSegment(id: 1, text: "Please note that registration closes this Friday at 5:00 PM and seats are allocated on a first-come, first-served basis.")
+        ]
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: chineseWithEnglishBody,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+
+        // 中文模板包着多条短英文活动标题 → 不能漏翻
+        let chineseWrapperWithEnglishItems = [
+            makeSegment(id: 0, text: "精彩活动尽在新加坡，本周为您精选以下线下聚会与讲座，欢迎查看详情。"),
+            makeSegment(id: 1, text: "Design Meetup Night"),
+            makeSegment(id: 2, text: "Founder Coffee Chat"),
+            makeSegment(id: 3, text: "AI Builders Showcase")
+        ]
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: chineseWrapperWithEnglishItems,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+    }
+
+    func testAlreadyTargetLanguageHonorsExplicitSourceLanguage() {
+        let chineseSegments = [
+            makeSegment(id: 0, text: "您的验证码为 123456，有效期十五分钟，请勿泄露给他人。")
+        ]
+
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: chineseSegments,
+            sourceLanguage: Locale.Language(identifier: "en"),
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+        XCTAssertTrue(LanguageDetector.isAlreadyTargetLanguage(
+            segments: chineseSegments,
+            sourceLanguage: Locale.Language(identifier: "zh-Hans"),
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: chineseSegments,
+            sourceLanguage: Locale.Language(identifier: "zh-Hant"),
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+    }
+
+    func testAlreadyTargetLanguageSkipsPureEnglishForEnglishTarget() {
+        let englishSegments = [
+            makeSegment(id: -1, text: "Weekly product update"),
+            makeSegment(id: 0, text: "We shipped faster loading and improved streaming stability across all workspaces this week.")
+        ]
+
+        XCTAssertTrue(LanguageDetector.isAlreadyTargetLanguage(
+            segments: englishSegments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "en-US")
+        ))
+        XCTAssertFalse(LanguageDetector.isAlreadyTargetLanguage(
+            segments: englishSegments,
+            sourceLanguage: nil,
+            targetLanguage: Locale.Language(identifier: "zh")
+        ))
+    }
+
     // MARK: - 引擎契约（用假引擎验证协议本身）
 
     func testFakeEnginesHonourTheProtocolContract() async throws {
